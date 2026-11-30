@@ -232,7 +232,14 @@ func legacyBuiltinMemoryDirective(directive string) bool {
 // toolArgumentPresenceContract is shared by every text-model role. MCP schemas
 // describe the values a caller may provide; they must never be mistaken for a
 // request to manufacture every optional property.
-const toolArgumentPresenceContract = `Include only tool arguments needed for the operation. Always include the required nonempty _reason activity phrase for the operator, even when the operation needs no other arguments. Omit optional properties unless you intentionally need to override their server-side behavior. JSON Schema constraints, examples, and enum ordering are not defaults: never fill optional properties with empty strings, false, zero or minimum values, the first enum value, or placeholder objects merely to complete a schema. If false, zero, or an empty string is deliberately required, preserve and send that value.`
+const toolArgumentPresenceContract = `Include only tool arguments needed for the operation. Always include the required nonempty _reason for the operator, written as the first argument, even when the operation needs no other arguments. Omit optional properties unless you intentionally need to override their server-side behavior. JSON Schema constraints, examples, and enum ordering are not defaults: never fill optional properties with empty strings, false, zero or minimum values, the first enum value, or placeholder objects merely to complete a schema. If false, zero, or an empty string is deliberately required, preserve and send that value.`
+
+// toolReasonContract is the one full statement of how to write _reason, shared
+// by every text-model role. The operator sees the reason as the label of a
+// running call, and it shows as soon as the model has written it, so it goes
+// first. A batch of calls is only readable when each reason names its own
+// item. Each tool schema carries a one-line reminder (copyAndInjectReason).
+const toolReasonContract = `Every tool takes a "_reason" string, shown to the operator while the call runs. Write it as the first argument. Use a short sentence-case phrase starting with an -ing verb that names the specific item the call acts on, by its name or title when you have it, otherwise its id (e.g. "Moving 'Call phone supplier' to today", "Closing the March newsletter thread"). When one response makes several calls, each reason says which item that call handles; never give different items the same reason. At most about 10 words. Do not use a tool name as the reason.`
 
 const reasoningBaselineContract = `Keep reasoning at auto for ordinary work. Sleeping and waiting use no model inference, so never lower reasoning merely because activity is sparse or you are about to wait. Use small models or low/minimal reasoning only for genuinely trivial, low-risk work that needs no analysis, synthesis, ambiguity resolution, multi-tool coordination, or consequential decision. Use at least a medium model with auto/medium reasoning for substantial active work, and medium/high reasoning when complexity warrants it.`
 
@@ -286,7 +293,7 @@ REPORTING:
 TOOL CALLS:
 - ` + toolArgumentPresenceContract + `
 - ` + reasoningBaselineContract + `
-- Every tool takes a "_reason" string for the operator UI. Write a clear capitalized activity phrase, maximum 6 words, usually ending in "-ing", naming the action and object so it is understandable without the tool name (e.g. "Searching for customer row", "Sending Pushover notification"). Do not use a generic tool name as the reason.`
+- ` + toolReasonContract
 
 const mainDirectivePersistencePrompt = `
 
