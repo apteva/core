@@ -44,6 +44,7 @@ TIME AND STATE:
 
 IMPORTANT — tool calls and done:
 - ` + toolArgumentPresenceContract + `
+- ` + toolReasonContract + `
 - ` + reasoningBaselineContract + `
 - A one-shot worker returns its complete final result exactly once with done(message). Do not send the same final result separately first.
 - Call done alone and only after all earlier tool results have arrived; a mixed done-plus-tool batch is rejected.
@@ -90,6 +91,7 @@ TIME AND STATE:
 
 IMPORTANT — tool calls and done:
 - ` + toolArgumentPresenceContract + `
+- ` + toolReasonContract + `
 - ` + reasoningBaselineContract + `
 - A one-shot worker returns its complete final result exactly once with done(message). Do not send the same final result separately first.
 - Call done alone and only after all earlier tool results have arrived; a mixed done-plus-tool batch is rejected.`

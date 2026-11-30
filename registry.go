@@ -659,11 +659,13 @@ func copyAndInjectReason(schema map[string]any) map[string]any {
 	props["_reason"] = map[string]any{
 		"type":        "string",
 		"minLength":   1,
-		"description": "Capitalized activity phrase, max 6 words, usually ending in -ing.",
+		"description": "Written first: sentence-case -ing phrase naming the item this call acts on.",
 	}
 	out["properties"] = props
-	// Add _reason to required list
-	var required []any
+	// _reason leads the required list. Models tend to write arguments in
+	// this order, and the operator's label for a call only appears once the
+	// reason has been written.
+	required := []any{"_reason"}
 	if existing, ok := schema["required"].([]any); ok {
 		required = append(required, existing...)
 	}
@@ -672,7 +674,6 @@ func copyAndInjectReason(schema map[string]any) map[string]any {
 			required = append(required, s)
 		}
 	}
-	required = append(required, "_reason")
 	out["required"] = required
 	return out
 }
