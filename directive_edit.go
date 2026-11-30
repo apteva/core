@@ -126,8 +126,60 @@ func applySingleDirectiveEdit(current string, edit directiveEdit) (string, []str
 	}
 }
 
+// directiveEditCorrectionResult answers a rejected evolve call. It asks for a
+// section edit and nothing about its size: an earlier wording asked for "the
+// smallest valid section edit", and a model then saved a shorter rule than
+// the one it had written.
 func directiveEditCorrectionResult(err error) string {
-	return fmt.Sprintf("error: %v. Correct the evolve arguments and retry once now with the smallest valid section edit; do not abandon the durable update or repeat the same invalid call", err)
+	return fmt.Sprintf("error: %v. Correct the evolve arguments and retry once now as a section edit, without shortening the rule you are saving; do not abandon the durable update or repeat the same invalid call", err)
+}
+
+const directiveSectionListLimit = 24
+
+// directiveSectionNotFound says which sections the directive has, so the
+// retry does not have to guess. A section is a Markdown heading. When the
+// requested name is not a heading but appears as text inside a section, such
+// as a bracketed label, the error names that section: the caller meant a
+// place that exists, and addressed it by something that is not a heading.
+func directiveSectionNotFound(lines []string, section string) error {
+	var names []string
+	seen := map[string]bool{}
+	containing := ""
+	current := ""
+	want := normalizeSectionName(section)
+	for _, line := range lines {
+		if name, isHeading := markdownHeadingName(line); isHeading {
+			current = name
+			if key := normalizeSectionName(name); !seen[key] {
+				seen[key] = true
+				names = append(names, name)
+			}
+			continue
+		}
+		// Very short names would match unrelated text.
+		if containing == "" && current != "" && len(want) >= 4 && strings.Contains(strings.ToLower(line), want) {
+			containing = current
+		}
+	}
+	if len(names) == 0 {
+		return fmt.Errorf("section %q not found; the directive has no Markdown headings, so use section_append to create this section", section)
+	}
+	listed := names
+	more := ""
+	if len(listed) > directiveSectionListLimit {
+		more = fmt.Sprintf(" and %d more", len(listed)-directiveSectionListLimit)
+		listed = listed[:directiveSectionListLimit]
+	}
+	quoted := make([]string, len(listed))
+	for i, name := range listed {
+		quoted[i] = fmt.Sprintf("%q", name)
+	}
+	message := fmt.Sprintf("section %q not found; a section is a Markdown heading, and this directive has: %s%s", section, strings.Join(quoted, ", "), more)
+	if containing != "" {
+		message += fmt.Sprintf(". %q is text inside the section %q, not a heading; use section %q and put a fragment of the line to change in match", section, containing, containing)
+	}
+	message += ". Change only the section and keep the same content"
+	return fmt.Errorf("%s", message)
 }
 
 func normalizeDirectiveEditMode(mode string) string {
@@ -243,7 +295,7 @@ func markdownSectionRename(current, section, newSection string) (string, error) 
 	lines := directiveLines(current)
 	header, _, _, ok := findMarkdownSection(lines, section)
 	if !ok {
-		return "", fmt.Errorf("section %q not found", section)
+		return "", directiveSectionNotFound(lines, section)
 	}
 	level, ok := markdownHeadingLevel(lines[header])
 	if !ok {
@@ -257,7 +309,7 @@ func markdownSectionReplaceLine(current, section, match, content string) (string
 	lines := directiveLines(current)
 	_, bodyStart, bodyEnd, ok := findMarkdownSection(lines, section)
 	if !ok {
-		return "", fmt.Errorf("section %q not found", section)
+		return "", directiveSectionNotFound(lines, section)
 	}
 	for i := bodyStart; i < bodyEnd; i++ {
 		if strings.Contains(lines[i], match) {
@@ -272,7 +324,7 @@ func markdownSectionRemoveLine(current, section, match string) (string, error) {
 	lines := directiveLines(current)
 	header, bodyStart, bodyEnd, ok := findMarkdownSection(lines, section)
 	if !ok {
-		return "", fmt.Errorf("section %q not found", section)
+		return "", directiveSectionNotFound(lines, section)
 	}
 	for i := bodyStart; i < bodyEnd; i++ {
 		if strings.Contains(lines[i], match) {
