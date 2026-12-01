@@ -162,10 +162,13 @@ func (s *Session) ArchiveToolResults(msg Message) (Message, error) {
 }
 
 func (s *Session) prepareEntryForDurability(entry SessionEntry) (SessionEntry, error) {
-	// Provider-facing attachments are one-shot inputs. Persist only a stable
-	// textual receipt: remote access URLs are commonly signed bearer tokens and
-	// become both unsafe and unusable when replayed after expiry or restart.
-	entry, _ = projectTransientAttachmentsFromEntry(entry)
+	// Linked attachments are one-shot inputs. Persist only a stable textual
+	// receipt: remote access URLs are commonly signed bearer tokens and become
+	// both unsafe and unusable when replayed after expiry or restart. Inline
+	// chat images are content, not access: their bytes go to the thread
+	// archive and the history keeps a reference.
+	entry = s.archiveChatImages(entry)
+	entry, _ = projectTransientAttachmentsFromEntry(entry, true)
 	if s == nil || len(entry.ToolResults) == 0 {
 		return entry, nil
 	}
@@ -181,6 +184,64 @@ func (s *Session) prepareEntryForDurability(entry SessionEntry) (SessionEntry, e
 		entry.ToolResults[i] = metadataOnlyArchivedToolResult(result)
 	}
 	return entry, nil
+}
+
+// archiveChatImages moves the bytes of inline chat images into the thread
+// archive and leaves a reference in their place. An image that cannot be
+// archived stays inline here and is then dropped with the usual receipt.
+func (s *Session) archiveChatImages(entry SessionEntry) SessionEntry {
+	var parts []ContentPart
+	for i, part := range entry.Parts {
+		if !isInlineChatImage(part) {
+			continue
+		}
+		if parts == nil {
+			parts = append([]ContentPart(nil), entry.Parts...)
+		}
+		ref, ok := "", false
+		if s != nil {
+			ref, ok = s.archive.ArchiveChatImage(part.ImageURL.URL)
+		}
+		if !ok {
+			// Not kept: mark it as an ordinary one-shot attachment.
+			parts[i] = ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: "unarchived:"}}
+			continue
+		}
+		parts[i] = ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: ref, Detail: part.ImageURL.Detail}}
+	}
+	if parts != nil {
+		entry.Parts = parts
+	}
+	return entry
+}
+
+// restoreChatImages loads archived chat images back into a message read from
+// the session. An image the archive no longer has becomes the usual receipt.
+func (s *Session) restoreChatImages(msg Message) Message {
+	var parts []ContentPart
+	for i, part := range msg.Parts {
+		if !isArchivedChatImage(part) {
+			continue
+		}
+		if parts == nil {
+			parts = append([]ContentPart(nil), msg.Parts...)
+		}
+		if url, ok := s.archive.ReadChatImage(part.ImageURL.URL); ok {
+			parts[i] = ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: url, Detail: part.ImageURL.Detail}}
+		}
+	}
+	if parts == nil {
+		return msg
+	}
+	msg.Parts = parts
+	// Whatever is still a reference could not be read.
+	for i := range msg.Parts {
+		if isArchivedChatImage(msg.Parts[i]) {
+			msg.Parts[i].ImageURL = &ImageURL{URL: "unarchived:"}
+		}
+	}
+	msg, _ = stripAttachmentsFromMessage(msg, true)
+	return msg
 }
 
 // projectEntriesForModelLoad migrates legacy full-payload entries into the
@@ -345,7 +406,7 @@ func (s *Session) LoadTail(n int, toolResultBudget ...int) (messages []Message, 
 	}
 	entries = sanitizeLegacyDynamicEntries(entries)
 	var attachmentProjectionCount int
-	entries, attachmentProjectionCount = projectTransientAttachmentsFromEntries(entries)
+	entries, attachmentProjectionCount = projectTransientAttachmentsFromEntries(entries, true)
 	durableEntries, migrated, archiveErr := s.archiveEntriesForDurability(entries)
 	if archiveErr == nil {
 		entries = durableEntries
@@ -393,6 +454,7 @@ func (s *Session) LoadTail(n int, toolResultBudget ...int) (messages []Message, 
 			ProviderState:      e.ProviderState,
 			EventIDs:           append([]string(nil), e.EventIDs...),
 		}
+		msg = s.restoreChatImages(msg)
 		// Normalize role: "tool_result" → "user" with ToolResults
 		if e.Role == "tool_result" {
 			msg.Role = "user"
@@ -447,7 +509,8 @@ func (s *Session) LoadAfter(after int64, limit int) (entries []SessionEntry, nex
 		if archiveErr != nil {
 			return nil, nextCursor, archiveErr
 		}
-		projected, _ := projectTransientAttachmentsFromEntry(archived[0])
+		// Readers of the history get the receipt, never image bytes.
+		projected, _ := projectTransientAttachmentsFromEntry(archived[0], false)
 		entries = append(entries, projected)
 		if entry.Sequence > nextCursor {
 			nextCursor = entry.Sequence
@@ -572,7 +635,7 @@ func (s *Session) compact(keepRecent int, force bool, summarize func(text string
 	}
 
 	entries = sanitizeLegacyDynamicEntries(entries)
-	entries, _ = projectTransientAttachmentsFromEntries(entries)
+	entries, _ = projectTransientAttachmentsFromEntries(entries, true)
 	entries, _, err = s.archiveEntriesForDurability(entries)
 	if err != nil {
 		s.mu.Unlock()
@@ -624,7 +687,7 @@ func (s *Session) compact(keepRecent int, force bool, summarize func(text string
 		return
 	}
 	entries = sanitizeLegacyDynamicEntries(entries)
-	entries, _ = projectTransientAttachmentsFromEntries(entries)
+	entries, _ = projectTransientAttachmentsFromEntries(entries, true)
 	entries, _, err = s.archiveEntriesForDurability(entries)
 	if err != nil {
 		return

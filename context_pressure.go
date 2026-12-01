@@ -3,7 +3,9 @@ package core
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -295,7 +297,9 @@ func prepareLatestToolImageTail(messages []Message) []Message {
 	return projected
 }
 
-// keptToolImageRetirement decides which kept tool images leave the request.
+// keptToolImageRetirement decides which kept images leave the request: the
+// images tools returned and the inline images chat messages carry share one
+// budget.
 // Kept images build up to a high mark; then the oldest retire in one batch,
 // down to a low mark. Retired images never come back. Between batches every
 // earlier message is sent exactly as before, so the provider's prompt cache
@@ -303,10 +307,14 @@ func prepareLatestToolImageTail(messages []Message) []Message {
 // message each time a new image arrived, and miss the cache from there on.
 type keptToolImageRetirement struct {
 	mu      sync.Mutex
-	retired map[string]bool // result key + image index
+	retired map[string]bool // result key + image index, or chat image key
+	// chatCost remembers each chat image's size estimate, so its bytes are
+	// decoded once and not on every request.
+	chatCost map[string]int
 }
 
 type keptToolImageRef struct {
+	// result is chatImageRef for a chat image; image is then its part index.
 	message, result, image int
 	key                    string
 	cost                   int
@@ -322,7 +330,24 @@ func (r *keptToolImageRetirement) apply(messages []Message, unseen func(ToolResu
 	names := toolNamesByCallID(messages)
 	var refs []keptToolImageRef // oldest first
 	present := make(map[string]bool)
+	// A chat image is unseen until the model has answered after it.
+	lastAssistant := -1
+	hasChatImages := false
 	for i, message := range messages {
+		if message.Role == "assistant" {
+			lastAssistant = i
+		}
+	}
+	for i, message := range messages {
+		for k, part := range message.Parts {
+			if !isInlineChatImage(part) {
+				continue
+			}
+			hasChatImages = true
+			key := chatImageKey(part)
+			present[key] = true
+			refs = append(refs, keptToolImageRef{message: i, result: chatImageRef, image: k, key: key, cost: r.chatImageCost(key, part), pinned: i > lastAssistant})
+		}
 		for j, result := range message.ToolResults {
 			if len(result.Images) == 0 {
 				continue
@@ -348,6 +373,11 @@ func (r *keptToolImageRetirement) apply(messages []Message, unseen func(ToolResu
 	for key := range r.retired {
 		if !present[key] {
 			delete(r.retired, key) // its message left the history
+		}
+	}
+	for key := range r.chatCost {
+		if !present[key] {
+			delete(r.chatCost, key)
 		}
 	}
 	count, tokens := 0, 0
@@ -383,11 +413,12 @@ func (r *keptToolImageRetirement) apply(messages []Message, unseen func(ToolResu
 	}
 	r.mu.Unlock()
 
-	if len(retired) == 0 {
+	if len(retired) == 0 && !hasChatImages {
 		return messages, 0, newlyRetired
 	}
 	projected := cloneMessages(messages)
 	for i := range projected {
+		projected[i].Parts = labelChatImages(projected[i].Parts, func(k int) bool { return retired[[3]int{i, chatImageRef, k}] })
 		for j := range projected[i].ToolResults {
 			target := &projected[i].ToolResults[j]
 			var images, removed []ToolImage
@@ -406,6 +437,75 @@ func (r *keptToolImageRetirement) apply(messages []Message, unseen func(ToolResu
 		}
 	}
 	return projected, len(retired), newlyRetired
+}
+
+const chatImageRef = -1
+
+// chatImageKey identifies a chat image by its content, so the same key names
+// it before and after a restart.
+func chatImageKey(part ContentPart) string {
+	sum := sha256.Sum256([]byte(part.ImageURL.URL))
+	return "chat:" + hex.EncodeToString(sum[:])
+}
+
+// chatImageCost must be called without r.mu held.
+func (r *keptToolImageRetirement) chatImageCost(key string, part ContentPart) int {
+	r.mu.Lock()
+	cost, ok := r.chatCost[key]
+	r.mu.Unlock()
+	if ok {
+		return cost
+	}
+	cost = defaultImageTokenEstimate
+	if data, decoded := decodeImageDataURL(part.ImageURL.URL); decoded {
+		cost = estimateImageTokens(data)
+	}
+	r.mu.Lock()
+	if r.chatCost == nil {
+		r.chatCost = make(map[string]int)
+	}
+	r.chatCost[key] = cost
+	r.mu.Unlock()
+	return cost
+}
+
+// labelChatImages puts a short label before each inline chat image, so the
+// model can tell them apart and name one, and replaces each retired image
+// with a line saying it was there. The numbering counts every image the
+// message arrived with and never changes, so the request prefix stays stable.
+func labelChatImages(parts []ContentPart, retired func(part int) bool) []ContentPart {
+	total := 0
+	for _, part := range parts {
+		if isInlineChatImage(part) {
+			total++
+		}
+	}
+	if total == 0 {
+		return parts
+	}
+	out := make([]ContentPart, 0, len(parts)+total)
+	n := 0
+	for k, part := range parts {
+		if !isInlineChatImage(part) {
+			out = append(out, part)
+			continue
+		}
+		n++
+		if retired(k) {
+			out = append(out, ContentPart{Type: "text", Text: chatImageRemovedNote(n, total)})
+			continue
+		}
+		out = append(out, ContentPart{Type: "text", Text: chatImageLabel(n, total)}, part)
+	}
+	return out
+}
+
+func chatImageLabel(n, total int) string {
+	return fmt.Sprintf("[Image %d of %d attached to this message]", n, total)
+}
+
+func chatImageRemovedNote(n, total int) string {
+	return fmt.Sprintf("[Image %d of %d attached to this message was removed from context to save context. You saw it earlier; ask for it again if you need to look at it once more.]", n, total)
 }
 
 // checkpointHistoryWindow trims history in occasional blocks instead of
@@ -447,7 +547,7 @@ func checkpointHistoryWindow(messages []Message, maxHistory int, protectedToolCa
 // The live message retains them for the next model decision; after a restart,
 // a stable receipt is safer than replaying old pixels or expired access URLs.
 func messageForSession(history []Message, msg Message) Message {
-	msg, _ = projectTransientAttachmentsFromMessage(msg)
+	msg, _ = stripAttachmentsFromMessage(msg, true)
 	names := toolNamesByCallID(history)
 	if len(msg.ToolResults) == 0 {
 		return msg

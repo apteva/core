@@ -3924,7 +3924,7 @@ func (t *Thinker) callLLMWithRetryMessages(ctx context.Context, messages []Messa
 					return fallbackResp, fallbackErr
 				}
 				if fallbackErr == nil {
-					if count := consumeTransientAttachments(t.messages); count > 0 {
+					if count := consumeOneShotAttachments(t.messages); count > 0 {
 						t.emitAttachmentLifecycle("attachment.consumed", count, name, "provider_request_completed")
 					}
 					return fallbackResp, nil
@@ -3962,7 +3962,7 @@ func (t *Thinker) callLLMWithRetryMessages(ctx context.Context, messages []Messa
 			continue
 		}
 		if err == nil {
-			if count := consumeTransientAttachments(t.messages); count > 0 {
+			if count := consumeOneShotAttachments(t.messages); count > 0 {
 				providerName := resp.Provider
 				if providerName == "" && primary != nil {
 					providerName = primary.Name()

@@ -65,11 +65,51 @@ func encodedQuerySeparators(parsed *url.URL) bool {
 	return true
 }
 
+// Chat images that arrive inline (the bytes are in the message, as a data
+// URL) stay in the conversation after the first request, like the images a
+// tool returns: the model often spends that first request loading a tool and
+// still needs the picture afterwards. Linked images and audio stay one-shot:
+// Core never downloads a link, and a signed link stops working.
+//
+// In the session file an inline image is a reference to the thread archive
+// (see archivedChatImageScheme) so the history carries no image bytes.
+const archivedChatImageScheme = "apteva-archive:sha256:"
+
+func isInlineChatImage(part ContentPart) bool {
+	if part.Type != "image_url" || part.ImageURL == nil {
+		return false
+	}
+	u := part.ImageURL.URL
+	if !strings.HasPrefix(u, "data:image/") {
+		return false
+	}
+	comma := strings.IndexByte(u, ',')
+	return comma > 0 && strings.Contains(u[:comma], ";base64")
+}
+
+func isArchivedChatImage(part ContentPart) bool {
+	return part.Type == "image_url" && part.ImageURL != nil && strings.HasPrefix(part.ImageURL.URL, archivedChatImageScheme)
+}
+
+func isKeptChatImage(part ContentPart) bool {
+	return isInlineChatImage(part) || isArchivedChatImage(part)
+}
+
+// isTransientAttachment reports whether a part is removed once a request has
+// carried it. With keepInline, inline chat images are not.
+func isTransientAttachment(part ContentPart, keepInline bool) bool {
+	if part.Type == "text" || part.Type == "file_ref" {
+		return false
+	}
+	return !keepInline || !isKeptChatImage(part)
+}
+
+// transientAttachmentCount counts every attachment, kept chat images included.
 func transientAttachmentCount(messages []Message) int {
 	count := 0
 	for _, msg := range messages {
 		for _, part := range msg.Parts {
-			if part.Type != "text" && part.Type != "file_ref" {
+			if isTransientAttachment(part, false) {
 				count++
 			}
 		}
@@ -77,19 +117,27 @@ func transientAttachmentCount(messages []Message) int {
 	return count
 }
 
+// projectTransientAttachmentsFromMessage removes every attachment and leaves
+// the history notice in their place.
 func projectTransientAttachmentsFromMessage(msg Message) (Message, int) {
+	return stripAttachmentsFromMessage(msg, false)
+}
+
+// stripAttachmentsFromMessage removes the message's one-shot attachments.
+// With keepInline, inline chat images stay where they are.
+func stripAttachmentsFromMessage(msg Message, keepInline bool) (Message, int) {
 	count := 0
 	var textParts []string
-	var refs []ContentPart
+	var keptParts []ContentPart
 	for _, part := range msg.Parts {
-		if part.Type == "file_ref" {
-			refs = append(refs, part)
-			continue
-		}
 		if part.Type == "text" {
 			if strings.TrimSpace(part.Text) != "" {
 				textParts = append(textParts, part.Text)
 			}
+			continue
+		}
+		if !isTransientAttachment(part, keepInline) {
+			keptParts = append(keptParts, part)
 			continue
 		}
 		count++
@@ -109,8 +157,8 @@ func projectTransientAttachmentsFromMessage(msg Message) (Message, int) {
 		}
 		projected.Content += transientAttachmentHistoryNotice
 	}
-	if len(refs) > 0 {
-		projected.Parts = append([]ContentPart{{Type: "text", Text: projected.Content}}, refs...)
+	if len(keptParts) > 0 {
+		projected.Parts = append([]ContentPart{{Type: "text", Text: projected.Content}}, keptParts...)
 	}
 	return projected, count
 }
@@ -129,21 +177,33 @@ func projectTransientAttachmentsFromMessages(messages []Message) ([]Message, int
 	return projected, total
 }
 
+// consumeTransientAttachments removes every attachment from the stored
+// messages, kept chat images included.
 func consumeTransientAttachments(messages []Message) int {
+	return consumeAttachments(messages, false)
+}
+
+// consumeOneShotAttachments removes the attachments a completed request has
+// used up. Inline chat images stay for the following requests.
+func consumeOneShotAttachments(messages []Message) int {
+	return consumeAttachments(messages, true)
+}
+
+func consumeAttachments(messages []Message, keepInline bool) int {
 	total := 0
 	for i := range messages {
 		var count int
-		messages[i], count = projectTransientAttachmentsFromMessage(messages[i])
+		messages[i], count = stripAttachmentsFromMessage(messages[i], keepInline)
 		total += count
 	}
 	return total
 }
 
-func projectTransientAttachmentsFromEntry(entry SessionEntry) (SessionEntry, int) {
-	projected, count := projectTransientAttachmentsFromMessage(Message{
+func projectTransientAttachmentsFromEntry(entry SessionEntry, keepInline bool) (SessionEntry, int) {
+	projected, count := stripAttachmentsFromMessage(Message{
 		Content: entry.Content,
 		Parts:   entry.Parts,
-	})
+	}, keepInline)
 	if count == 0 {
 		return entry, 0
 	}
@@ -152,12 +212,12 @@ func projectTransientAttachmentsFromEntry(entry SessionEntry) (SessionEntry, int
 	return entry, count
 }
 
-func projectTransientAttachmentsFromEntries(entries []SessionEntry) ([]SessionEntry, int) {
+func projectTransientAttachmentsFromEntries(entries []SessionEntry, keepInline bool) ([]SessionEntry, int) {
 	projected := make([]SessionEntry, len(entries))
 	total := 0
 	for i, entry := range entries {
 		var count int
-		projected[i], count = projectTransientAttachmentsFromEntry(entry)
+		projected[i], count = projectTransientAttachmentsFromEntry(entry, keepInline)
 		total += count
 	}
 	return projected, total

@@ -312,6 +312,48 @@ func (a *ToolResultArchive) appendCallRecord(result ToolResult) error {
 	return nil
 }
 
+// ArchiveChatImage stores the image of an inline chat image (a base64 data
+// URL) and returns the reference that stands for it in the session file.
+func (a *ToolResultArchive) ArchiveChatImage(dataURL string) (string, bool) {
+	if a == nil {
+		return "", false
+	}
+	data, ok := decodeImageDataURL(dataURL)
+	if !ok || len(data) == 0 {
+		return "", false
+	}
+	mime := strings.TrimPrefix(dataURL[:strings.IndexByte(dataURL, ';')], "data:")
+	images := []ToolImage{{MIMEType: mime, Data: data}}
+	// The MIME type is not part of the v1 hash; the object carries it.
+	hash := toolResultPayloadSHA256("", images, false)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	err := writeImmutableToolResultObject(a.objectPath(hash), archivedToolResultObject{
+		Version:            toolResultArchiveVersion,
+		SHA256:             hash,
+		Images:             images,
+		OriginalBytes:      len(data),
+		OriginalImageBytes: len(data),
+		CreatedAt:          time.Now().UTC(),
+	})
+	if err != nil {
+		return "", false
+	}
+	return archivedChatImageScheme + hash, true
+}
+
+// ReadChatImage returns the data URL of an archived chat image.
+func (a *ToolResultArchive) ReadChatImage(ref string) (string, bool) {
+	if a == nil || !strings.HasPrefix(ref, archivedChatImageScheme) {
+		return "", false
+	}
+	object, err := a.Read(strings.TrimPrefix(ref, archivedChatImageScheme))
+	if err != nil || len(object.Images) != 1 || len(object.Images[0].Data) == 0 {
+		return "", false
+	}
+	return toolImageDataURL(object.Images[0]), true
+}
+
 func (a *ToolResultArchive) Read(refOrHash string) (archivedToolResultObject, error) {
 	if a == nil {
 		return archivedToolResultObject{}, errors.New("tool result archive is unavailable")
