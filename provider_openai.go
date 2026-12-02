@@ -336,8 +336,10 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, messages []Message, mod
 		"messages": openAIMessages,
 		"stream":   true,
 	}
-	// OpenAI supports stream_options for usage in streaming; Fireworks may not
-	if p.name == "openai" || p.name == "managed" {
+	// OpenAI supports stream_options for usage in streaming; Fireworks may not.
+	// Apteva Models (the LLM Gateway) follows OpenAI: without it a stream
+	// carries no usage, and context accounting falls back to estimates.
+	if p.name == "openai" || p.name == "managed" || p.name == "apteva-models" {
 		reqMap["stream_options"] = map[string]any{"include_usage": true}
 	}
 	// Add tools if provider supports them.
