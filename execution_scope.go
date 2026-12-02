@@ -1,6 +1,10 @@
 package core
 
-import "fmt"
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
 
 // Exact-thread rules are additive to the instance controller. They are not
 // inherited by descendants and cannot bypass an instance breakpoint.
@@ -31,6 +35,60 @@ func cloneExecutionControl(in ExecutionControlConfig) ExecutionControlConfig {
 	in.Threads = cloneExecutionThreads(in.Threads)
 	return in
 }
+
+// executionControlToSave returns what a /control action leaves in the saved
+// config. Only a release is saved. A pause or a step asked for while running
+// lasts until the process ends, so a forgotten one cannot hold the agent
+// after a restart. A pause the saved config already declares, for an agent
+// set up to start paused, stays as declared until it is released.
+func executionControlToSave(saved, live ExecutionControlConfig) ExecutionControlConfig {
+	out := cloneExecutionControl(live)
+	if out.Mode != ExecutionAuto {
+		out.Mode = saved.Mode
+	}
+	// A thread rule is always a pause or a step; releasing it removes it.
+	out.Threads = nil
+	for id := range live.Threads {
+		if rule, declared := saved.Threads[id]; declared {
+			if out.Threads == nil {
+				out.Threads = map[string]ExecutionThreadControl{}
+			}
+			rule.Breakpoints = append([]string(nil), rule.Breakpoints...)
+			out.Threads[id] = rule
+		}
+	}
+	return out
+}
+
+// executionHolds describes the pauses a config starts with, for the log.
+func executionHolds(cfg ExecutionControlConfig) string {
+	var holds []string
+	if mode := normalizeExecutionMode(cfg.Mode); mode != ExecutionAuto {
+		bps := cfg.Breakpoints
+		if len(bps) == 0 {
+			bps = defaultExecutionBreakpoints()
+		}
+		holds = append(holds, fmt.Sprintf("every thread is %s at %s", mode, strings.Join(bps, ", ")))
+	}
+	ids := make([]string, 0, len(cfg.Threads))
+	for id := range cfg.Threads {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		rule := cfg.Threads[id]
+		if rule.Mode == ExecutionAuto {
+			continue
+		}
+		bps := rule.Breakpoints
+		if len(bps) == 0 {
+			bps = defaultExecutionBreakpoints()
+		}
+		holds = append(holds, fmt.Sprintf("thread %s is %s at %s", id, rule.Mode, strings.Join(bps, ", ")))
+	}
+	return strings.Join(holds, "; ")
+}
+
 func validateExecutionControl(cfg ExecutionControlConfig) error {
 	if cfg.Scope != "" && cfg.Scope != "instance" {
 		return fmt.Errorf("execution_control.scope must be instance; use threads for exact-thread rules")

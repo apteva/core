@@ -1056,3 +1056,82 @@ func TestAPI_MemoryRoot_RejectsBadMethod(t *testing.T) {
 		t.Errorf("expected 405, got %d", w.Code)
 	}
 }
+
+// A pause or a step asked for over /control holds the running agent but is
+// not saved, so a restart does not bring it back. A release is saved.
+func TestAPI_ControlPauseIsNotSavedForTheNextStart(t *testing.T) {
+	post := func(api *APIServer, body string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		api.control(w, httptest.NewRequest("POST", "/control", strings.NewReader(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", body, w.Code, w.Body.String())
+		}
+	}
+	api, thinker := newTestAPI()
+	thinker.execution = NewExecutionController(ExecutionControlConfig{})
+	for _, action := range []string{"pause", "step"} {
+		post(api, `{"action":"`+action+`"}`)
+		if !thinker.execution.ShouldGate(ExecutionPhaseLLMDone) {
+			t.Fatalf("%s did not hold the running agent", action)
+		}
+		saved := thinker.config.GetExecutionControl()
+		if NewExecutionController(saved).ShouldGate(ExecutionPhaseLLMDone) || executionHolds(saved) != "" {
+			t.Fatalf("%s was saved for the next start: %#v", action, saved)
+		}
+	}
+
+	// An agent set up to start paused stays that way until it is released.
+	declared := ExecutionControlConfig{Mode: ExecutionPaused, Breakpoints: []string{string(ExecutionPhaseIterationStart)}}
+	if err := thinker.config.SetExecutionControl(declared); err != nil {
+		t.Fatal(err)
+	}
+	thinker.execution = NewExecutionController(thinker.config.GetExecutionControl())
+	if got := executionHolds(thinker.config.GetExecutionControl()); got != "every thread is paused at iteration.start" {
+		t.Fatalf("startup log line = %q", got)
+	}
+	post(api, `{"action":"step"}`)
+	if saved := thinker.config.GetExecutionControl(); saved.Mode != ExecutionPaused {
+		t.Fatalf("a step changed the declared pause to %q", saved.Mode)
+	}
+	post(api, `{"action":"run"}`)
+	if saved := thinker.config.GetExecutionControl(); normalizeExecutionMode(saved.Mode) != ExecutionAuto {
+		t.Fatalf("the release was not saved: %#v", saved)
+	}
+	post(api, `{"action":"pause"}`)
+	if saved := thinker.config.GetExecutionControl(); normalizeExecutionMode(saved.Mode) != ExecutionAuto {
+		t.Fatalf("a later pause was saved: %#v", saved)
+	}
+}
+
+// /status says at the top level when a breakpoint holds the agent.
+func TestAPI_StatusSaysWhenABreakpointHoldsTheAgent(t *testing.T) {
+	api, thinker := newTestAPI()
+	thinker.execution = NewExecutionController(ExecutionControlConfig{Mode: ExecutionPaused})
+	held := func() any {
+		w := httptest.NewRecorder()
+		api.status(w, httptest.NewRequest("GET", "/status", nil))
+		var body map[string]any
+		json.Unmarshal(w.Body.Bytes(), &body)
+		if body["paused"] != false {
+			t.Fatalf("paused = %v; it is the agent's own pause", body["paused"])
+		}
+		return body["held"]
+	}
+	if held() != false {
+		t.Fatal("held before any thread reached a breakpoint")
+	}
+	done := make(chan bool, 1)
+	go func() { done <- thinker.executionGate(ExecutionPhaseLLMDone, ExecutionGate{Summary: "reply ready"}) }()
+	deadline := time.Now().Add(time.Second)
+	for held() != true {
+		if time.Now().After(deadline) {
+			t.Fatal("held stayed false while a thread waited at llm.done")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	thinker.execution.Control(ExecutionControlAction{Action: "run"})
+	if !<-done || held() != false {
+		t.Fatal("held stayed true after the release")
+	}
+}

@@ -177,6 +177,7 @@ func (a *APIServer) status(w http.ResponseWriter, r *http.Request) {
 	elapsed := time.Since(a.startTime)
 	status := a.thinker.status()
 
+	executionStatus := a.thinker.executionStatus()
 	body := map[string]any{
 		"uptime_seconds":        int(elapsed.Seconds()),
 		"inference":             a.thinker.inferenceSnapshot(),
@@ -192,8 +193,12 @@ func (a *APIServer) status(w http.ResponseWriter, r *http.Request) {
 		"memories":              a.thinker.memory.Count(),
 		"paused":                status.Paused,
 		"llm_active":            status.LLMActive,
-		"execution_control":     a.thinker.executionStatus(),
+		"execution_control":     executionStatus,
 		"execution_checkpoints": a.thinker.executionCheckpointMeta(),
+		// True while any thread waits at an execution-control breakpoint. The
+		// agent is then doing nothing until someone releases it; "paused"
+		// above is the agent's own pause and stays false.
+		"held": executionStatus.WaitingCount > 0,
 	}
 	// The agent's chosen provider can't run in this process (its credentials
 	// arrive only at start). Nothing else runs in its place.
@@ -1111,7 +1116,7 @@ func (a *APIServer) control(w http.ResponseWriter, r *http.Request) {
 			cfg.Mode = body.Mode
 		}
 		a.thinker.execution.ApplyConfig(cfg)
-		if err := a.thinker.config.SetExecutionControl(cfg); err != nil {
+		if err := a.thinker.config.SetExecutionControl(executionControlToSave(a.thinker.config.GetExecutionControl(), cfg)); err != nil {
 			http.Error(w, "persist execution control: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -1131,7 +1136,7 @@ func (a *APIServer) control(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	cfg := a.thinker.execution.Config()
+	cfg := executionControlToSave(a.thinker.config.GetExecutionControl(), a.thinker.execution.Config())
 	if err := a.thinker.config.SetExecutionControl(cfg); err != nil {
 		http.Error(w, "persist execution control: "+err.Error(), http.StatusInternalServerError)
 		return

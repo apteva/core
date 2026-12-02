@@ -153,8 +153,12 @@ work, configure Core before startup:
 }
 ```
 
-Thread rules target exact IDs, are persisted with configuration, and are not
-inherited by children. All threads still share the instance controller. An
+Thread rules target exact IDs and are not inherited by children. A pause in the
+configuration Core starts with holds after every restart until it is released.
+A pause or step asked for over `POST /control` holds the running process only
+and is not saved; a `run` is saved. Core logs a `BOOT` line when it starts
+paused, and `/status` has a top-level `held` that is true while any thread waits
+at a breakpoint (`paused` there is the agent's own pause). All threads still share the instance controller. An
 instance breakpoint takes precedence: a thread-scoped run or step cannot release
 it. Instance `run` resumes the instance gate while retaining explicit thread
 pauses. An explicit instance `step` can release one selected gate, as before.
