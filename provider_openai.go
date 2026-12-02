@@ -830,6 +830,50 @@ func NewNvidiaProvider(apiKey string) LLMProvider {
 	}
 }
 
+// Apteva Models is Apteva's own model service: an OpenAI-compatible endpoint
+// that serves public model names such as "apteva-fast" and is paid per call
+// from the account's Apteva plan.
+const (
+	// AptevaModelsDefaultBaseURL is where the service lives unless
+	// APTEVA_MODELS_BASE_URL says otherwise.
+	AptevaModelsDefaultBaseURL = "https://services.apteva.ai/models/v1"
+	aptevaModelsDefaultModel   = "apteva-fast"
+)
+
+// aptevaModelsChatURL turns a base URL into the chat completions address.
+// It accepts the base with or without a trailing slash, and a value that
+// already names the chat completions path.
+func aptevaModelsChatURL(baseURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = AptevaModelsDefaultBaseURL
+	}
+	if strings.HasSuffix(base, "/chat/completions") {
+		return base
+	}
+	return base + "/chat/completions"
+}
+
+// NewAptevaModelsProvider calls Apteva Models with the account's key. The
+// service bills per call, not per token, so token costs are zero here and
+// the spend is what the Apteva account shows.
+func NewAptevaModelsProvider(apiKey, baseURL string) LLMProvider {
+	return &OpenAICompatProvider{
+		name:       "apteva-models",
+		apiKey:     apiKey,
+		url:        aptevaModelsChatURL(baseURL),
+		authHeader: "Bearer",
+		models: map[ModelTier]string{
+			ModelLarge:  aptevaModelsDefaultModel,
+			ModelMedium: aptevaModelsDefaultModel,
+			ModelSmall:  aptevaModelsDefaultModel,
+		},
+		inputCost:  0,
+		cachedCost: 0,
+		outputCost: 0,
+	}
+}
+
 // NewVeniceProvider — privacy-focused inference gateway at venice.ai.
 // OpenAI-compatible /chat/completions endpoint, large rotating catalog
 // (Llama, Qwen, GLM, Mistral, plus Claude/Grok/Gemini reseller variants).

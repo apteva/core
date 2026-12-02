@@ -49,6 +49,7 @@ var providerRequiredEnv = map[string][]string{
 	"ollama":              {"OLLAMA_HOST"},
 	"nvidia":              {"NVIDIA_API_KEY"},
 	"venice":              {"VENICE_API_KEY"},
+	"apteva-models":       {"APTEVA_MODELS_API_KEY"},
 }
 
 // missingProviderEnv returns the required variables that are not set.
