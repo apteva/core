@@ -468,6 +468,12 @@ func createProviderByName(name string) LLMProvider {
 		if key := os.Getenv("NVIDIA_API_KEY"); key != "" {
 			return NewNvidiaProvider(key)
 		}
+	case "apteva-models":
+		// Apteva's own model service. The base URL is optional: set it to
+		// point at another deployment of the service.
+		if key := os.Getenv("APTEVA_MODELS_API_KEY"); key != "" {
+			return NewAptevaModelsProvider(key, os.Getenv("APTEVA_MODELS_BASE_URL"))
+		}
 	case "venice":
 		// Venice AI — privacy-focused OpenAI-compatible gateway with a
 		// large rotating model catalog (Llama, Qwen, GLM, Mistral,
@@ -828,7 +834,7 @@ func buildProviderPoolWithCapabilities(cfg *Config, activate bool) (*ProviderPoo
 	// requires OLLAMA_HOST set explicitly and only returns non-nil
 	// when the user has it running.
 	if len(pool.providers) == 0 && pool.unavailable == nil {
-		for _, name := range []string{"opencode-go", "fireworks", "anthropic", "google", "openai", "xai", "venice", "nvidia", "ollama"} {
+		for _, name := range []string{"opencode-go", "fireworks", "anthropic", "google", "openai", "xai", "venice", "nvidia", "apteva-models", "ollama"} {
 			if p := createProviderByName(name); p != nil {
 				pool.providers[name] = p
 				pool.order = append(pool.order, name)
