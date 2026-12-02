@@ -261,3 +261,166 @@ func TestConsumeTransientAttachmentsStillRemovesInlineImages(t *testing.T) {
 		t.Fatalf("removed %d, parts %#v", got, messages[0].Parts)
 	}
 }
+
+// A picture sent again is a new image: the first copy having retired must not
+// hide it. Messages are named by their inbox event when they have one, and by
+// content and copy count when they do not.
+func TestChatImageSentAgainAfterRetirementIsShown(t *testing.T) {
+	for _, named := range []bool{true, false} {
+		t.Run(fmt.Sprintf("event_ids=%v", named), func(t *testing.T) {
+			frames := testFrames(t, keptToolImagesHighCount+1)
+			image := func(i, seq int) Message {
+				m := Message{Role: "user", Parts: []ContentPart{{Type: "text", Text: "look"}, chatImagePart(frames[i])}}
+				if named {
+					m.EventIDs = []string{fmt.Sprintf("evt-%d", seq)}
+				}
+				return m
+			}
+			var r keptToolImageRetirement
+			var msgs []Message
+			for i := range frames {
+				msgs = append(msgs, image(i, i), Message{Role: "assistant", Content: "ok"})
+			}
+			_, removed, retired := r.apply(msgs, nil)
+			want := len(frames) - keptToolImagesLowCount
+			if removed != want || retired != want {
+				t.Fatalf("removed %d, retired %d, want the oldest %d", removed, retired, want)
+			}
+
+			// The first picture again, not answered yet.
+			msgs = append(msgs, image(0, len(frames)))
+			projected, removed, retired := r.apply(msgs, nil)
+			if got := inlineChatImages(projected[len(projected)-1:]); len(got) != 1 || removed != want || retired != 0 {
+				t.Fatalf("the picture sent again: %d images in its message, %d removed, %d retired", len(got), removed, retired)
+			}
+			// It stays once the model has answered, and the old copy stays out.
+			msgs = append(msgs, Message{Role: "assistant", Content: "ok"})
+			projected, removed, _ = r.apply(msgs, nil)
+			if got := inlineChatImages(projected[len(projected)-2:]); len(got) != 1 || removed != want {
+				t.Fatalf("after the answer: %d images in its message, %d removed", len(got), removed)
+			}
+			if got := inlineChatImages(projected[:1]); len(got) != 0 {
+				t.Fatal("the retired first copy came back")
+			}
+		})
+	}
+}
+
+// The images of a late tool result travel in a message. They keep their
+// tool's caption, get no chat label, and stay for the following requests.
+func TestLateToolImagesKeepTheirCaptionAndStay(t *testing.T) {
+	frames := testFrames(t, 2)
+	th := &Thinker{threadID: "main", session: NewSession(t.TempDir(), "main")}
+	late := toolResponseParts(ToolResponse{Images: []ToolImage{{Data: frames[0]}}}, "video_frames")
+	th.messages = []Message{
+		{Role: "system", Content: "Help."},
+		{Role: "user", Parts: append([]ContentPart{{Type: "text", Text: "[late-result] Tool video_frames completed."}, chatImagePart(frames[1])}, late...)},
+	}
+	request := th.prepareToolResultRequest(th.messages)
+	text := requestText(request)
+	if !strings.Contains(text, "[Image from video_frames]") || !strings.Contains(text, chatImageLabel(1, 1)) || strings.Contains(text, "of 2") {
+		t.Fatalf("want the tool caption on the late image and a label on the one chat image: %q", text)
+	}
+	for _, part := range request[1].Parts {
+		if part.ToolImage != nil {
+			t.Fatal("the request carries Core's tool image marker")
+		}
+	}
+	consumeOneShotAttachments(th.messages)
+	if got := inlineChatImages(th.prepareToolResultRequest(th.messages)); len(got) != 2 {
+		t.Fatalf("after the first request %d images remain, want both", len(got))
+	}
+	// The marker is saved with the message and loaded back.
+	if err := th.session.AppendMessage(th.messages[1], 1, TokenUsage{}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _ := th.session.LoadTail(10)
+	marked := 0
+	for _, part := range loaded[0].Parts {
+		if isInlineChatImage(part) && part.ToolImage != nil && part.ToolImage.Tool == "video_frames" {
+			marked++
+		}
+	}
+	if marked != 1 {
+		t.Fatalf("reload kept %d marked tool images, want 1", marked)
+	}
+	// The API payload never has the marker.
+	for _, part := range convertAudioURLParts(th.messages[1].Parts) {
+		if part.ToolImage != nil {
+			t.Fatal("the provider payload carries Core's tool image marker")
+		}
+	}
+}
+
+// A late screen capture is replaced by the next image from the same tool,
+// like one that arrived in time.
+func TestLateLatestToolImageIsReplacedByANewerOne(t *testing.T) {
+	frames := testFrames(t, 3)
+	th := &Thinker{threadID: "main", session: NewSession(t.TempDir(), "main")}
+	late := func(frame []byte) Message {
+		parts := toolResponseParts(ToolResponse{Images: []ToolImage{{Data: frame}}}, "computer_screenshot")
+		return Message{Role: "user", Parts: append([]ContentPart{{Type: "text", Text: "[late-result] Tool computer_screenshot completed."}}, parts...)}
+	}
+	th.messages = []Message{{Role: "system", Content: "Help."}, late(frames[0])}
+	if got := inlineChatImages(th.prepareToolResultRequest(th.messages)); len(got) != 1 {
+		t.Fatalf("the only late capture: %d images sent, want 1", len(got))
+	}
+	th.messages = append(th.messages, Message{Role: "assistant", Content: "ok"}, late(frames[1]))
+	request := th.prepareToolResultRequest(th.messages)
+	if got := inlineChatImages(request); len(got) != 1 || got[0] != th.messages[3].Parts[2].ImageURL.URL {
+		t.Fatalf("two late captures: %d images sent, want only the newer", len(got))
+	}
+	if !strings.Contains(requestText(request[1:2]), "A newer image from computer_screenshot replaced this one") {
+		t.Fatalf("the replaced capture left no line: %q", requestText(request[1:2]))
+	}
+	// A capture that arrives in time replaces the late one too.
+	appendToolTurn(th, "shot-3", "computer_screenshot", "Captured.", []ToolImage{{Data: frames[2]}})
+	if got := inlineChatImages(th.prepareToolResultRequest(th.messages)[:4]); len(got) != 0 {
+		t.Fatalf("a newer capture arrived: %d late captures still sent", len(got))
+	}
+}
+
+// Retired chat images stay retired after a restart.
+func TestRetiredChatImagesStayRetiredAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	frames := testFrames(t, keptToolImagesHighCount+1)
+	th := &Thinker{threadID: "main", session: NewSession(dir, "main")}
+	th.messages = []Message{{Role: "system", Content: "Help."}}
+	for i, frame := range frames {
+		user := Message{Role: "user", EventIDs: []string{fmt.Sprintf("evt-%d", i)}, Parts: []ContentPart{{Type: "text", Text: "look"}, chatImagePart(frame)}}
+		reply := Message{Role: "assistant", Content: "ok"}
+		th.messages = append(th.messages, user, reply)
+		for _, m := range []Message{user, reply} {
+			if err := th.session.AppendMessage(m, i, TokenUsage{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before := th.prepareToolResultRequest(th.messages)
+	if got := len(inlineChatImages(before)); got != keptToolImagesLowCount {
+		t.Fatalf("before the restart %d images are sent, want %d", got, keptToolImagesLowCount)
+	}
+	// Enough old messages leave the history that the rest fits the budget.
+	keep := 2 * (keptToolImagesLowCount + 3)
+
+	restarted := &Thinker{threadID: "main", session: NewSession(dir, "main")}
+	saved, _ := restarted.session.LoadTail(keep)
+	restarted.messages = append([]Message{{Role: "system", Content: "Help."}}, saved...)
+	restarted.keptToolImages.restore(restarted.session.RetiredChatImages())
+	if got := len(inlineChatImages(restarted.messages)); got != keptToolImagesLowCount+3 {
+		t.Fatalf("the reloaded history holds %d images, want %d", got, keptToolImagesLowCount+3)
+	}
+	epoch := restarted.promptCacheEpoch
+	after := restarted.prepareToolResultRequest(restarted.messages)
+	if got := len(inlineChatImages(after)); got != keptToolImagesLowCount || restarted.promptCacheEpoch != epoch {
+		t.Fatalf("after the restart %d images are sent (cache epoch %d -> %d), want the same %d and no reset", got, epoch, restarted.promptCacheEpoch, keptToolImagesLowCount)
+	}
+
+	// A cleared conversation forgets them.
+	if err := restarted.session.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	if got := restarted.session.RetiredChatImages(); len(got) != 0 {
+		t.Fatalf("a reset session still lists %d retired images", len(got))
+	}
+}

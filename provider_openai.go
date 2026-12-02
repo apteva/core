@@ -166,6 +166,7 @@ func convertAudioURLParts(parts []ContentPart) []ContentPart {
 				}
 			}
 		} else {
+			p.ToolImage = nil // Core's own marker, not part of the API
 			out = append(out, p)
 		}
 	}

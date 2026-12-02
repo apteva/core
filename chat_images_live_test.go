@@ -18,33 +18,13 @@ import (
 //	RUN_CHAT_IMAGE_LIVE=claude-subscription Sonnet through the local Apteva Server
 //	  (CHAT_IMAGE_LIVE_CORE_KEY: a running agent's core key;
 //	   CHAT_IMAGE_LIVE_SERVER_URL: defaults to http://localhost:5280)
+//	RUN_CHAT_IMAGE_LIVE=kimi                Kimi K3 through OpenCode Go (OPENCODE_GO_API_KEY)
 func TestIntegration_ChatImageSurvivesToolLoading(t *testing.T) {
 	target := os.Getenv("RUN_CHAT_IMAGE_LIVE")
 	if testing.Short() || target == "" {
-		t.Skip("set RUN_CHAT_IMAGE_LIVE=codex or claude-subscription without -short")
+		t.Skip("set RUN_CHAT_IMAGE_LIVE=codex, claude-subscription or kimi without -short")
 	}
-	var provider LLMProvider
-	var model string
-	switch target {
-	case "codex":
-		token := codexAccessTokenForMemorySmoke(t)
-		if token == "" {
-			t.Fatal("live Codex test requested without a valid local credential")
-		}
-		provider, model = toolReasonLiveProvider(t, token), "gpt-6.2-sol"
-	case "claude-subscription":
-		key := os.Getenv("CHAT_IMAGE_LIVE_CORE_KEY")
-		if key == "" {
-			t.Fatal("set CHAT_IMAGE_LIVE_CORE_KEY to a running agent's core key")
-		}
-		serverURL := strings.TrimRight(os.Getenv("CHAT_IMAGE_LIVE_SERVER_URL"), "/")
-		if serverURL == "" {
-			serverURL = "http://localhost:5280"
-		}
-		provider, model = NewClaudeSubscriptionProvider(serverURL+"/api/llm/claude-subscription/chat/completions", key), "sonnet"
-	default:
-		t.Fatalf("unknown RUN_CHAT_IMAGE_LIVE %q", target)
-	}
+	provider, model := chatImageLiveProvider(t, target)
 
 	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 	frames := liveVideoFrames(t, rng, 2)
@@ -118,4 +98,154 @@ func TestIntegration_ChatImageSurvivesToolLoading(t *testing.T) {
 			t.Fatalf("image %d is %s with the square %s; the answer does not say so: %q", i+1, frame.color, frame.corner, answer)
 		}
 	}
+}
+
+func chatImageLiveProvider(t *testing.T, target string) (LLMProvider, string) {
+	t.Helper()
+	var provider LLMProvider
+	var model string
+	switch target {
+	case "codex":
+		token := codexAccessTokenForMemorySmoke(t)
+		if token == "" {
+			t.Fatal("live Codex test requested without a valid local credential")
+		}
+		provider, model = toolReasonLiveProvider(t, token), "gpt-6.2-sol"
+	case "claude-subscription":
+		key := os.Getenv("CHAT_IMAGE_LIVE_CORE_KEY")
+		if key == "" {
+			t.Fatal("set CHAT_IMAGE_LIVE_CORE_KEY to a running agent's core key")
+		}
+		serverURL := strings.TrimRight(os.Getenv("CHAT_IMAGE_LIVE_SERVER_URL"), "/")
+		if serverURL == "" {
+			serverURL = "http://localhost:5280"
+		}
+		provider, model = NewClaudeSubscriptionProvider(serverURL+"/api/llm/claude-subscription/chat/completions", key), "sonnet"
+	case "kimi":
+		loadIntegrationEnv()
+		key := os.Getenv("OPENCODE_GO_API_KEY")
+		if key == "" {
+			t.Fatal("set OPENCODE_GO_API_KEY for the live Kimi test")
+		}
+		provider, model = NewOpenCodeGoProvider(key), "kimi-k3"
+	default:
+		t.Fatalf("unknown RUN_CHAT_IMAGE_LIVE %q", target)
+	}
+	return provider, model
+}
+
+// TestIntegration_ChatImageFollowUps runs the cases found in review against a
+// real model (RUN_CHAT_IMAGE_LIVE as above):
+//   - a picture sent again after its first copy retired is shown to the model;
+//   - the image of a late tool result and a chat image in one message are
+//     told apart by their labels;
+//   - kimi only: a model on the same gateway that refuses image input
+//     (glm-5.3) answers once Core asks again without the images.
+func TestIntegration_ChatImageFollowUps(t *testing.T) {
+	target := os.Getenv("RUN_CHAT_IMAGE_LIVE")
+	if testing.Short() || target == "" {
+		t.Skip("set RUN_CHAT_IMAGE_LIVE=codex, claude-subscription or kimi without -short")
+	}
+	provider, model := chatImageLiveProvider(t, target)
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	const system = "You answer questions about the images in the conversation, in one or two plain sentences."
+	const question = "What colour is the background, and in which corner is the white square?"
+	ask := func(t *testing.T, th *Thinker) (string, []Message) {
+		t.Helper()
+		request := th.prepareToolResultRequest(th.messages)
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		defer cancel()
+		resp, err := provider.Chat(ctx, request, model, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", model, err)
+		}
+		answer := strings.ToLower(resp.Text)
+		t.Logf("model=%s images_sent=%d prompt=%d answer=%q", model, len(inlineChatImages(request)), resp.Usage.PromptTokens, answer)
+		return answer, request
+	}
+	says := func(answer string, frame liveFrame) bool {
+		return strings.Contains(answer, frame.color) && strings.Contains(strings.ReplaceAll(answer, "-", " "), strings.ReplaceAll(frame.corner, "-", " "))
+	}
+
+	t.Run("picture sent again after retirement", func(t *testing.T) {
+		frames := liveVideoFrames(t, rng, keptToolImagesHighCount+1)
+		th := newTestThinker()
+		defer th.Stop()
+		th.session = NewSession(t.TempDir(), "main")
+		th.messages = []Message{{Role: "system", Content: system}}
+		for _, frame := range frames {
+			th.messages = append(th.messages,
+				Message{Role: "user", Parts: []ContentPart{{Type: "text", Text: "Keep this screenshot for later."}, chatImagePart(frame.data)}},
+				Message{Role: "assistant", Content: "Noted."})
+		}
+		if got := len(inlineChatImages(th.prepareToolResultRequest(th.messages))); got != keptToolImagesLowCount {
+			t.Fatalf("%d images sent after the batch, want %d", got, keptToolImagesLowCount)
+		}
+		th.messages = append(th.messages, Message{Role: "user", Parts: []ContentPart{
+			{Type: "text", Text: "Here is one more screenshot. Answer about this one only. " + question}, chatImagePart(frames[0].data)}})
+		answer, request := ask(t, th)
+		if got := len(inlineChatImages(request[len(request)-1:])); got != 1 {
+			t.Fatalf("the picture sent again was left out of the request (%d images in its message)", got)
+		}
+		t.Logf("sent again: %s background, white square %s", frames[0].color, frames[0].corner)
+		if !says(answer, frames[0]) {
+			t.Fatalf("the picture is %s with the square %s; the answer does not say so: %q", frames[0].color, frames[0].corner, answer)
+		}
+	})
+
+	t.Run("late tool image beside a chat image", func(t *testing.T) {
+		frames := liveVideoFrames(t, rng, 2)
+		th := newTestThinker()
+		defer th.Stop()
+		th.session = NewSession(t.TempDir(), "main")
+		parts := []ContentPart{{Type: "text", Text: "[late-result] Tool video_frames (call id=call_1) completed: 1 frame extracted.\n" +
+			"For the image from video_frames and for my attached screenshot, each in its own sentence: " + question}}
+		parts = append(parts, toolResponseParts(ToolResponse{Images: []ToolImage{{Data: frames[0].data}}}, "video_frames")...)
+		parts = append(parts, chatImagePart(frames[1].data))
+		th.messages = []Message{{Role: "system", Content: system}, {Role: "user", Parts: parts}}
+		answer, request := ask(t, th)
+		text := requestText(request)
+		if !strings.Contains(text, "[Image from video_frames]") || !strings.Contains(text, chatImageLabel(1, 1)) {
+			t.Fatalf("the request lacks the tool caption or the chat label: %q", text)
+		}
+		t.Logf("video_frames: %s, %s; attached: %s, %s", frames[0].color, frames[0].corner, frames[1].color, frames[1].corner)
+		for i, frame := range frames {
+			if !says(answer, frame) {
+				t.Fatalf("image %d is %s with the square %s; the answer does not say so: %q", i+1, frame.color, frame.corner, answer)
+			}
+		}
+	})
+
+	if target != "kimi" {
+		return
+	}
+	t.Run("a model that refuses images", func(t *testing.T) {
+		const refusing = "glm-5.3"
+		th := retryTestThinker(&fixedModelProvider{LLMProvider: NewOpenCodeGoProvider(os.Getenv("OPENCODE_GO_API_KEY")), model: refusing})
+		th.session = NewSession(t.TempDir(), "main")
+		frame := liveVideoFrames(t, rng, 1)[0]
+		th.messages = []Message{
+			{Role: "system", Content: "Answer in one short sentence."},
+			{Role: "user", Parts: []ContentPart{{Type: "text", Text: "Say hello, then say whether you can see an image."}, chatImagePart(frame.data)}},
+		}
+		// The model on its own refuses the request while it carries the image.
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		defer cancel()
+		if _, err := th.provider.Chat(ctx, th.messages, refusing, nil, nil, nil, nil); err == nil {
+			t.Skipf("%s accepted an image; it no longer shows the refusal", refusing)
+		} else {
+			t.Logf("%s with the image: %v", refusing, err)
+			if !isProviderRequestRejection(err) {
+				t.Fatalf("Core does not read this as a refused request: %v", err)
+			}
+		}
+		resp, err := th.callLLMWithRetry(context.Background())
+		if err != nil {
+			t.Fatalf("no answer after the retry without images: %v", err)
+		}
+		t.Logf("%s without the image: %q", refusing, resp.Text)
+		if len(inlineChatImages(th.messages)) != 0 || !strings.Contains(requestText(th.messages), transientAttachmentHistoryNotice) {
+			t.Fatalf("the conversation still holds the refused image: %#v", th.messages[1])
+		}
+	})
 }

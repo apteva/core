@@ -235,6 +235,63 @@ func isProviderAttachmentInputError(err error) bool {
 		strings.Contains(msg, "invalid_image_url")
 }
 
+// isProviderRequestRejection reports that the provider refused the request
+// as sent: a client error that is not about credentials, limits or a missing
+// model.
+func isProviderRequestRejection(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, code := range []string{"api error 400:", "api error 413:", "api error 415:", "api error 422:"} {
+		if strings.Contains(msg, code) {
+			return true
+		}
+	}
+	return false
+}
+
+const rejectedToolImagesNote = "the model could not take them"
+
+// projectImagesFromMessages returns the request without any image: chat
+// attachments become the usual notice, and tool results say their images
+// were left out. It also returns how many images and attachments it removed.
+func projectImagesFromMessages(messages []Message) ([]Message, int) {
+	projected, count := projectTransientAttachmentsFromMessages(cloneMessages(messages))
+	return projected, count + dropToolResultImages(projected)
+}
+
+// dropToolResultImages removes every image from the tool results in place.
+func dropToolResultImages(messages []Message) int {
+	names := toolNamesByCallID(messages)
+	count := 0
+	for i := range messages {
+		for j := range messages[i].ToolResults {
+			result := &messages[i].ToolResults[j]
+			if len(result.Images) == 0 {
+				continue
+			}
+			source := toolResultName(*result, names)
+			if source == "" {
+				source = "this tool"
+			}
+			result.Content = appendToolResultNote(result.Content, fmt.Sprintf("[%d image(s) returned by %s were removed: %s.]", len(result.Images), source, rejectedToolImagesNote))
+			count += len(result.Images)
+			result.Images = nil
+		}
+	}
+	return count
+}
+
+// dropRejectedImages removes the images from the stored conversation after a
+// request only went through without them, so the next request is not refused
+// the same way.
+func (t *Thinker) dropRejectedImages(provider string) {
+	count := consumeTransientAttachments(t.messages) + dropToolResultImages(t.messages)
+	t.emitAttachmentLifecycle("attachment.quarantined", count, provider, "provider_rejected_images")
+	logMsg("ATTACHMENT", fmt.Sprintf("[%s] removed %d images from the conversation: %s only accepted the request without them", t.threadID, count, provider))
+}
+
 func (t *Thinker) emitAttachmentLifecycle(eventType string, count int, provider, reason string) {
 	if t == nil || t.telemetry == nil || count == 0 {
 		return

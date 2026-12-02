@@ -936,6 +936,7 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 			thinker.messages[0].Content += contextBlock
 		}
 		thinker.messages = append(thinker.messages, saved...)
+		thinker.keptToolImages.restore(thinker.session.RetiredChatImages())
 		if thinker.work != nil {
 			for _, m := range saved {
 				if m.Work != nil {

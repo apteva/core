@@ -207,7 +207,7 @@ func (s *Session) archiveChatImages(entry SessionEntry) SessionEntry {
 			parts[i] = ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: "unarchived:"}}
 			continue
 		}
-		parts[i] = ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: ref, Detail: part.ImageURL.Detail}}
+		parts[i].ImageURL = &ImageURL{URL: ref, Detail: part.ImageURL.Detail}
 	}
 	if parts != nil {
 		entry.Parts = parts
@@ -227,7 +227,7 @@ func (s *Session) restoreChatImages(msg Message) Message {
 			parts = append([]ContentPart(nil), msg.Parts...)
 		}
 		if url, ok := s.archive.ReadChatImage(part.ImageURL.URL); ok {
-			parts[i] = ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: url, Detail: part.ImageURL.Detail}}
+			parts[i].ImageURL = &ImageURL{URL: url, Detail: part.ImageURL.Detail}
 		}
 	}
 	if parts == nil {
@@ -923,11 +923,55 @@ func stripLegacySystemThreadEvents(content string) (string, bool) {
 	return result, true
 }
 
+// retiredChatImagesPath is the small file beside the history that lists the
+// chat images the thread has retired from its requests.
+func retiredChatImagesPath(sessionPath string) string {
+	return strings.TrimSuffix(sessionPath, ".jsonl") + ".retired-images.json"
+}
+
+// RetiredChatImages returns the chat images retired before this process
+// started, so they stay out of the requests after a restart.
+func (s *Session) RetiredChatImages() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := os.ReadFile(retiredChatImagesPath(s.path))
+	if err != nil {
+		return nil
+	}
+	var keys []string
+	if json.Unmarshal(data, &keys) != nil {
+		return nil
+	}
+	return keys
+}
+
+// SaveRetiredChatImages records which chat images have retired. A failed
+// write only means those images return once after a restart.
+func (s *Session) SaveRetiredChatImages(keys []string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := retiredChatImagesPath(s.path)
+	if len(keys) == 0 {
+		os.Remove(path)
+		return
+	}
+	if data, err := json.Marshal(keys); err == nil {
+		_ = atomicWriteFile(path, data, 0600)
+	}
+}
+
 // Delete removes the history file.
 func (s *Session) Delete() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	os.Remove(s.path)
+	os.Remove(retiredChatImagesPath(s.path))
 }
 
 // Reset removes the durable conversation journal while keeping the Session
@@ -941,6 +985,7 @@ func (s *Session) Reset() error {
 	if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	os.Remove(retiredChatImagesPath(s.path))
 	s.revision++
 	s.count = 0
 	s.nextSeq = 0
@@ -964,6 +1009,7 @@ func (s *Session) Rename(newThreadID string) error {
 			return err
 		}
 	}
+	_ = os.Rename(retiredChatImagesPath(s.path), retiredChatImagesPath(newPath))
 	s.path = newPath
 	if s.archive != nil {
 		if err := s.archive.RenameThread(newThreadID); err != nil {
