@@ -168,14 +168,19 @@ func toolImageCaption(img ToolImage) string {
 }
 
 // toolImageParts renders tool images as labelled message parts, for paths
-// that cannot attach them to a tool result.
-func toolImageParts(images []ToolImage) []ContentPart {
+// that cannot attach them to a tool result. Each image is marked with its
+// tool, so it keeps the tool's caption and retention hint.
+func toolImageParts(images []ToolImage, toolName string) []ContentPart {
 	var parts []ContentPart
 	for _, img := range images {
 		if caption := toolImageCaption(img); caption != "" {
 			parts = append(parts, ContentPart{Type: "text", Text: caption})
 		}
-		parts = append(parts, ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: toolImageDataURL(img)}})
+		parts = append(parts, ContentPart{
+			Type:      "image_url",
+			ImageURL:  &ImageURL{URL: toolImageDataURL(img)},
+			ToolImage: &ToolImageSource{Tool: toolName, Latest: toolImageIsLatest(img, toolName)},
+		})
 	}
 	return parts
 }

@@ -78,7 +78,7 @@ func (t *Thinker) acquireToolSlotForContext(ctx context.Context) bool {
 // message instead of in a tool result.
 func toolResponseParts(resp ToolResponse, toolName string) []ContentPart {
 	parts := append([]ContentPart(nil), resp.Parts...)
-	parts = append(parts, toolImageParts(labelToolImages(resp.Images, toolName))...)
+	parts = append(parts, toolImageParts(labelToolImages(resp.Images, toolName), toolName)...)
 	if resp.IsError {
 		parts = append(parts, ContentPart{Type: "text", Text: fmt.Sprintf("Tool failed: %s", resp.Text)})
 	}

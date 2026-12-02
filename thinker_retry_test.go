@@ -425,3 +425,63 @@ func TestProviderRetryDelayClassifiesFailures(t *testing.T) {
 		t.Fatalf("transient cap = %s", got)
 	}
 }
+
+// A model that takes no images refuses every request while the conversation
+// holds one. Core asks once more without them and drops them when that works.
+func TestCallLLMWithRetryDropsImagesAModelRefuses(t *testing.T) {
+	provider := &scriptedRetryProvider{
+		name:       "primary",
+		failures:   1,
+		failureErr: errors.New(`API error 400: {"error":{"message":"this model does not accept image input"}}`),
+		response:   ChatResponse{Text: "recovered"},
+	}
+	thinker := retryTestThinker(provider)
+	frames := testFrames(t, 2)
+	thinker.messages[1] = Message{Role: "user", Parts: []ContentPart{{Type: "text", Text: "What is on this screenshot?"}, chatImagePart(frames[0])}}
+	thinker.messages = append(thinker.messages,
+		Message{Role: "assistant", ToolCalls: []NativeToolCall{{ID: "view-1", Name: "render_view"}}},
+		Message{Role: "user", ToolResults: []ToolResult{{CallID: "view-1", Content: "Rendered.", Images: []ToolImage{{Data: frames[1], Label: "View"}}}}},
+	)
+
+	resp, err := thinker.callLLMWithRetry(context.Background())
+	if err != nil || resp.Text != "recovered" {
+		t.Fatalf("response=%q err=%v", resp.Text, err)
+	}
+	images := func(messages []Message) int {
+		n := len(inlineChatImages(messages))
+		for _, m := range messages {
+			for _, r := range m.ToolResults {
+				n += len(r.Images)
+			}
+		}
+		return n
+	}
+	if provider.calls != 2 || images(provider.messages[0]) != 2 || images(provider.messages[1]) != 0 {
+		t.Fatalf("calls=%d, images sent %d then %d; want 2 calls, 2 images then none", provider.calls, images(provider.messages[0]), images(provider.messages[1]))
+	}
+	if images(thinker.messages) != 0 || !strings.Contains(thinker.messages[3].ToolResults[0].Content, rejectedToolImagesNote) {
+		t.Fatalf("the conversation still holds the refused images: %#v", thinker.messages)
+	}
+}
+
+// When the request is refused without its images too, they were not the
+// reason, and the conversation keeps them.
+func TestCallLLMWithRetryKeepsImagesWhenTheyWereNotTheReason(t *testing.T) {
+	provider := &scriptedRetryProvider{
+		name:       "primary",
+		failures:   100,
+		failureErr: errors.New(`API error 400: {"error":{"message":"unknown parameter"}}`),
+	}
+	thinker := retryTestThinker(provider)
+	thinker.messages[1] = Message{Role: "user", Parts: []ContentPart{{Type: "text", Text: "What is on this screenshot?"}, chatImagePart(testFrames(t, 1)[0])}}
+
+	if _, err := thinker.callLLMWithRetry(context.Background()); err == nil {
+		t.Fatal("want the provider's error")
+	}
+	if len(provider.messages) < 2 || len(inlineChatImages(provider.messages[1])) != 0 {
+		t.Fatalf("want a second request without the image, got %d requests", len(provider.messages))
+	}
+	if len(inlineChatImages(thinker.messages)) != 1 {
+		t.Fatal("the conversation lost an image the provider did not object to")
+	}
+}

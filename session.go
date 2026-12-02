@@ -162,10 +162,13 @@ func (s *Session) ArchiveToolResults(msg Message) (Message, error) {
 }
 
 func (s *Session) prepareEntryForDurability(entry SessionEntry) (SessionEntry, error) {
-	// Provider-facing attachments are one-shot inputs. Persist only a stable
-	// textual receipt: remote access URLs are commonly signed bearer tokens and
-	// become both unsafe and unusable when replayed after expiry or restart.
-	entry, _ = projectTransientAttachmentsFromEntry(entry)
+	// Linked attachments are one-shot inputs. Persist only a stable textual
+	// receipt: remote access URLs are commonly signed bearer tokens and become
+	// both unsafe and unusable when replayed after expiry or restart. Inline
+	// chat images are content, not access: their bytes go to the thread
+	// archive and the history keeps a reference.
+	entry = s.archiveChatImages(entry)
+	entry, _ = projectTransientAttachmentsFromEntry(entry, true)
 	if s == nil || len(entry.ToolResults) == 0 {
 		return entry, nil
 	}
@@ -181,6 +184,64 @@ func (s *Session) prepareEntryForDurability(entry SessionEntry) (SessionEntry, e
 		entry.ToolResults[i] = metadataOnlyArchivedToolResult(result)
 	}
 	return entry, nil
+}
+
+// archiveChatImages moves the bytes of inline chat images into the thread
+// archive and leaves a reference in their place. An image that cannot be
+// archived stays inline here and is then dropped with the usual receipt.
+func (s *Session) archiveChatImages(entry SessionEntry) SessionEntry {
+	var parts []ContentPart
+	for i, part := range entry.Parts {
+		if !isInlineChatImage(part) {
+			continue
+		}
+		if parts == nil {
+			parts = append([]ContentPart(nil), entry.Parts...)
+		}
+		ref, ok := "", false
+		if s != nil {
+			ref, ok = s.archive.ArchiveChatImage(part.ImageURL.URL)
+		}
+		if !ok {
+			// Not kept: mark it as an ordinary one-shot attachment.
+			parts[i] = ContentPart{Type: "image_url", ImageURL: &ImageURL{URL: "unarchived:"}}
+			continue
+		}
+		parts[i].ImageURL = &ImageURL{URL: ref, Detail: part.ImageURL.Detail}
+	}
+	if parts != nil {
+		entry.Parts = parts
+	}
+	return entry
+}
+
+// restoreChatImages loads archived chat images back into a message read from
+// the session. An image the archive no longer has becomes the usual receipt.
+func (s *Session) restoreChatImages(msg Message) Message {
+	var parts []ContentPart
+	for i, part := range msg.Parts {
+		if !isArchivedChatImage(part) {
+			continue
+		}
+		if parts == nil {
+			parts = append([]ContentPart(nil), msg.Parts...)
+		}
+		if url, ok := s.archive.ReadChatImage(part.ImageURL.URL); ok {
+			parts[i].ImageURL = &ImageURL{URL: url, Detail: part.ImageURL.Detail}
+		}
+	}
+	if parts == nil {
+		return msg
+	}
+	msg.Parts = parts
+	// Whatever is still a reference could not be read.
+	for i := range msg.Parts {
+		if isArchivedChatImage(msg.Parts[i]) {
+			msg.Parts[i].ImageURL = &ImageURL{URL: "unarchived:"}
+		}
+	}
+	msg, _ = stripAttachmentsFromMessage(msg, true)
+	return msg
 }
 
 // projectEntriesForModelLoad migrates legacy full-payload entries into the
@@ -345,7 +406,7 @@ func (s *Session) LoadTail(n int, toolResultBudget ...int) (messages []Message, 
 	}
 	entries = sanitizeLegacyDynamicEntries(entries)
 	var attachmentProjectionCount int
-	entries, attachmentProjectionCount = projectTransientAttachmentsFromEntries(entries)
+	entries, attachmentProjectionCount = projectTransientAttachmentsFromEntries(entries, true)
 	durableEntries, migrated, archiveErr := s.archiveEntriesForDurability(entries)
 	if archiveErr == nil {
 		entries = durableEntries
@@ -393,6 +454,7 @@ func (s *Session) LoadTail(n int, toolResultBudget ...int) (messages []Message, 
 			ProviderState:      e.ProviderState,
 			EventIDs:           append([]string(nil), e.EventIDs...),
 		}
+		msg = s.restoreChatImages(msg)
 		// Normalize role: "tool_result" → "user" with ToolResults
 		if e.Role == "tool_result" {
 			msg.Role = "user"
@@ -447,7 +509,8 @@ func (s *Session) LoadAfter(after int64, limit int) (entries []SessionEntry, nex
 		if archiveErr != nil {
 			return nil, nextCursor, archiveErr
 		}
-		projected, _ := projectTransientAttachmentsFromEntry(archived[0])
+		// Readers of the history get the receipt, never image bytes.
+		projected, _ := projectTransientAttachmentsFromEntry(archived[0], false)
 		entries = append(entries, projected)
 		if entry.Sequence > nextCursor {
 			nextCursor = entry.Sequence
@@ -572,7 +635,7 @@ func (s *Session) compact(keepRecent int, force bool, summarize func(text string
 	}
 
 	entries = sanitizeLegacyDynamicEntries(entries)
-	entries, _ = projectTransientAttachmentsFromEntries(entries)
+	entries, _ = projectTransientAttachmentsFromEntries(entries, true)
 	entries, _, err = s.archiveEntriesForDurability(entries)
 	if err != nil {
 		s.mu.Unlock()
@@ -624,7 +687,7 @@ func (s *Session) compact(keepRecent int, force bool, summarize func(text string
 		return
 	}
 	entries = sanitizeLegacyDynamicEntries(entries)
-	entries, _ = projectTransientAttachmentsFromEntries(entries)
+	entries, _ = projectTransientAttachmentsFromEntries(entries, true)
 	entries, _, err = s.archiveEntriesForDurability(entries)
 	if err != nil {
 		return
@@ -860,11 +923,55 @@ func stripLegacySystemThreadEvents(content string) (string, bool) {
 	return result, true
 }
 
+// retiredChatImagesPath is the small file beside the history that lists the
+// chat images the thread has retired from its requests.
+func retiredChatImagesPath(sessionPath string) string {
+	return strings.TrimSuffix(sessionPath, ".jsonl") + ".retired-images.json"
+}
+
+// RetiredChatImages returns the chat images retired before this process
+// started, so they stay out of the requests after a restart.
+func (s *Session) RetiredChatImages() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	data, err := os.ReadFile(retiredChatImagesPath(s.path))
+	if err != nil {
+		return nil
+	}
+	var keys []string
+	if json.Unmarshal(data, &keys) != nil {
+		return nil
+	}
+	return keys
+}
+
+// SaveRetiredChatImages records which chat images have retired. A failed
+// write only means those images return once after a restart.
+func (s *Session) SaveRetiredChatImages(keys []string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	path := retiredChatImagesPath(s.path)
+	if len(keys) == 0 {
+		os.Remove(path)
+		return
+	}
+	if data, err := json.Marshal(keys); err == nil {
+		_ = atomicWriteFile(path, data, 0600)
+	}
+}
+
 // Delete removes the history file.
 func (s *Session) Delete() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	os.Remove(s.path)
+	os.Remove(retiredChatImagesPath(s.path))
 }
 
 // Reset removes the durable conversation journal while keeping the Session
@@ -878,6 +985,7 @@ func (s *Session) Reset() error {
 	if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	os.Remove(retiredChatImagesPath(s.path))
 	s.revision++
 	s.count = 0
 	s.nextSeq = 0
@@ -901,6 +1009,7 @@ func (s *Session) Rename(newThreadID string) error {
 			return err
 		}
 	}
+	_ = os.Rename(retiredChatImagesPath(s.path), retiredChatImagesPath(newPath))
 	s.path = newPath
 	if s.archive != nil {
 		if err := s.archive.RenameThread(newThreadID); err != nil {

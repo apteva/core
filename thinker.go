@@ -1510,6 +1510,7 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 		// Append saved messages after system prompt
 		t.messages = append(t.messages, saved...)
 		t.markLoadedToolResultsHistorical(saved)
+		t.keptToolImages.restore(t.session.RetiredChatImages())
 		logMsg("SESSION", fmt.Sprintf("loaded %d messages from history (%d compacted summaries)", len(saved), len(summaries)))
 	}
 	if len(t.mainInboxEvents) > 0 {
@@ -3849,6 +3850,8 @@ func (t *Thinker) callLLMWithRetryMessages(ctx context.Context, messages []Messa
 	defer cancelBudget()
 	attempt := 0
 	attachmentRecoveryUsed := false
+	// The request as it was before its images were left out for a retry.
+	var imagesWithheld []Message
 	permanentFallbacks := map[string]error{}
 	for {
 		primary := t.provider
@@ -3889,6 +3892,19 @@ func (t *Thinker) callLLMWithRetryMessages(ctx context.Context, messages []Messa
 			logMsg("ATTACHMENT", fmt.Sprintf("[%s] quarantined %d rejected attachments; retrying prepared turn without them", t.threadID, count))
 			continue
 		}
+		// A provider that refuses a request carrying images may be refusing
+		// the images: a model that takes none, or one that is too large. Ask
+		// once more without them. They leave the history only if that works.
+		if err != nil && imagesWithheld != nil && isProviderRequestRejection(err) {
+			messages, imagesWithheld = imagesWithheld, nil // the images were not the reason
+		} else if err != nil && !attachmentRecoveryUsed && isProviderRequestRejection(err) && !isContextLengthError(err) {
+			if stripped, count := projectImagesFromMessages(messages); count > 0 {
+				imagesWithheld, messages = messages, stripped
+				attachmentRecoveryUsed = true
+				logMsg("ATTACHMENT", fmt.Sprintf("[%s] %s rejected a request with %d images (%v); retrying without them", t.threadID, primary.Name(), count, err))
+				continue
+			}
+		}
 		// A provider that can't run here is the agent's choice, not an outage:
 		// moving the request to another provider is left to the user.
 		if err != nil && !isContextLengthError(err) && !errors.Is(err, ErrProviderUnavailable) && ctx.Err() == nil && primary != nil && t.pool != nil && t.pool.Count() > 1 {
@@ -3924,7 +3940,10 @@ func (t *Thinker) callLLMWithRetryMessages(ctx context.Context, messages []Messa
 					return fallbackResp, fallbackErr
 				}
 				if fallbackErr == nil {
-					if count := consumeTransientAttachments(t.messages); count > 0 {
+					if imagesWithheld != nil {
+						t.dropRejectedImages(name)
+					}
+					if count := consumeOneShotAttachments(t.messages); count > 0 {
 						t.emitAttachmentLifecycle("attachment.consumed", count, name, "provider_request_completed")
 					}
 					return fallbackResp, nil
@@ -3962,7 +3981,10 @@ func (t *Thinker) callLLMWithRetryMessages(ctx context.Context, messages []Messa
 			continue
 		}
 		if err == nil {
-			if count := consumeTransientAttachments(t.messages); count > 0 {
+			if imagesWithheld != nil {
+				t.dropRejectedImages(resp.Provider)
+			}
+			if count := consumeOneShotAttachments(t.messages); count > 0 {
 				providerName := resp.Provider
 				if providerName == "" && primary != nil {
 					providerName = primary.Name()

@@ -49,6 +49,18 @@ type ContentPart struct {
 	InputAudio *InputAudio `json:"input_audio,omitempty"` // type=input_audio
 	AudioURL   *AudioURL   `json:"audio_url,omitempty"`   // type=audio_url
 	FileRef    *FileRef    `json:"file_ref,omitempty"`    // type=file_ref; opaque server-owned reference, never bytes
+	// ToolImage marks an image a tool returned late (see toolResponseParts).
+	// Providers never receive it.
+	ToolImage *ToolImageSource `json:"tool_image,omitempty"`
+}
+
+// ToolImageSource says which tool an image in a message came from. Its call
+// was already answered with a placeholder, so the image could not travel in a
+// tool result. Latest is the tool's retention hint: a newer image from the
+// same tool replaces this one.
+type ToolImageSource struct {
+	Tool   string `json:"tool"`
+	Latest bool   `json:"latest,omitempty"`
 }
 
 type ImageURL struct {
