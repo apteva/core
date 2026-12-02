@@ -156,6 +156,21 @@ func TestExecutionScopedAPIAndPersistence(t *testing.T) {
 	if !thinker.execution.ShouldGateThread("main", ExecutionPhaseIterationStart) || thinker.execution.ShouldGateThread("worker", ExecutionPhaseIterationStart) {
 		t.Fatal("API changed instance scope")
 	}
+	// A pause asked for while running is not saved: after a restart the
+	// thread runs.
+	if saved := thinker.config.GetExecutionControl(); len(saved.Threads) != 0 || NewExecutionController(saved).ShouldGateThread("main", ExecutionPhaseIterationStart) {
+		t.Fatalf("a runtime thread pause was saved: %#v", saved)
+	}
+	// A pause the saved config declares stays through a step and a restart.
+	if err := thinker.config.SetExecutionControl(rootPausedExecutionConfig()); err != nil {
+		t.Fatal(err)
+	}
+	thinker.execution = NewExecutionController(thinker.config.GetExecutionControl())
+	stepped := httptest.NewRecorder()
+	api.control(stepped, httptest.NewRequest(http.MethodPost, "/control", strings.NewReader(`{"action":"step","scope":"thread","thread_id":"main"}`)))
+	if stepped.Code != 200 {
+		t.Fatal(stepped.Code, stepped.Body.String())
+	}
 	config := thinker.config.GetExecutionControl()
 	data, _ := json.Marshal(config)
 	var restored ExecutionControlConfig
@@ -167,6 +182,12 @@ func TestExecutionScopedAPIAndPersistence(t *testing.T) {
 	waitForActiveThread(t, c, "main") // step credits are never persisted
 	c.CancelThread("main")
 	requireGateResult(t, root, false)
+	// Releasing it is saved.
+	released := httptest.NewRecorder()
+	api.control(released, httptest.NewRequest(http.MethodPost, "/control", strings.NewReader(`{"action":"run","scope":"thread","thread_id":"main"}`)))
+	if saved := thinker.config.GetExecutionControl(); released.Code != 200 || len(saved.Threads) != 0 {
+		t.Fatalf("releasing the declared pause left %#v (status %d)", saved, released.Code)
+	}
 	w := httptest.NewRecorder()
 	api.control(w, httptest.NewRequest(http.MethodPost, "/control", strings.NewReader(`{"action":"run","scope":"thread"}`)))
 	if w.Code != 400 {

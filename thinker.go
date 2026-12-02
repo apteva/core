@@ -1438,6 +1438,9 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 		checkpoints:            NewExecutionCheckpointStore(),
 		blobs:                  NewBlobStore(DefaultBlobMaxTotal, DefaultBlobTTL),
 	}
+	if holds := executionHolds(t.execution.Config()); holds != "" {
+		logMsg("BOOT", "starting paused by the saved execution control: "+holds+". Nothing runs past those points until it is released (POST /control run).")
+	}
 	t.eventLifecycle = NewEventLifecycle(config, t.telemetry)
 	t.eventExecutionIDs = map[string]bool{}
 	t.mainInboxEvents = config.getMainEvents()
