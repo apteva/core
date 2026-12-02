@@ -28,14 +28,19 @@ func TestAptevaModelsChatURL(t *testing.T) {
 // with the key as a bearer token and the public model name.
 func TestAptevaModelsProviderCallsTheServiceWithTheAccountKey(t *testing.T) {
 	var gotPath, gotAuth, gotModel string
+	var gotUsage bool
 	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath, gotAuth = r.URL.Path, r.Header.Get("Authorization")
 		raw, _ := io.ReadAll(r.Body)
 		var body struct {
-			Model string `json:"model"`
+			Model         string `json:"model"`
+			StreamOptions struct {
+				IncludeUsage bool `json:"include_usage"`
+			} `json:"stream_options"`
 		}
 		_ = json.Unmarshal(raw, &body)
 		gotModel = body.Model
+		gotUsage = body.StreamOptions.IncludeUsage
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
 		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n")
@@ -70,6 +75,9 @@ func TestAptevaModelsProviderCallsTheServiceWithTheAccountKey(t *testing.T) {
 	}
 	if gotPath != "/models/v1/chat/completions" || gotAuth != "Bearer apm_test_key" || gotModel != "apteva-fast" {
 		t.Fatalf("request: path=%q auth=%q model=%q", gotPath, gotAuth, gotModel)
+	}
+	if !gotUsage {
+		t.Fatal("a streamed request must ask for usage (stream_options.include_usage)")
 	}
 }
 
