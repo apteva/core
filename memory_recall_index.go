@@ -39,6 +39,13 @@ func (h *recallHeap) Pop() any {
 }
 
 func (ms *MemoryStore) recallIndexed(queries []string, n int, thread ...string) []MemoryRecallMatch {
+	return ms.recallIndexedExcept(queries, n, nil, thread...)
+}
+
+// recallIndexedExcept is recallIndexed without the records skip reports true
+// for. A skipped record takes no place in the result, so the next best one
+// is returned instead.
+func (ms *MemoryStore) recallIndexedExcept(queries []string, n int, skip func(MemoryRecord) bool, thread ...string) []MemoryRecallMatch {
 	if n <= 0 {
 		n = 5
 	}
@@ -56,7 +63,7 @@ func (ms *MemoryStore) recallIndexed(queries []string, n int, thread ...string) 
 		}
 		seen[query] = true
 		plan := queryPlan{tokens: recallQueryTokenSets(query)}
-		if ms.backend != nil {
+		if ms.useEmbeddings() {
 			plan.embedding, _ = ms.cachedQueryEmbedding(query)
 			if plan.embedding != nil {
 				all = true
@@ -99,6 +106,7 @@ func (ms *MemoryStore) recallIndexed(queries []string, n int, thread ...string) 
 		if len(thread) > 0 && !memoryVisible(r, thread[0]) {
 			return
 		}
+
 		signal := 0.0
 		for _, plan := range plans {
 			var s float64
@@ -122,6 +130,10 @@ func (ms *MemoryStore) recallIndexed(queries []string, n int, thread ...string) 
 			w = .05
 		}
 		candidate := recallCandidate{scoredRec: scoredRec{rec: r, signal: signal, score: signal * w * math.Pow(.5, now.Sub(r.TS).Hours()/24/memoryHalfLifeDays)}, key: ms.normalized[id]}
+		// Only a record that would be returned is worth the skip check.
+		if skip != nil && (selected.Len() < n || betterMemory(candidate.scoredRec, selected.values[0].scoredRec)) && skip(r) {
+			return
+		}
 		if i, exists := selected.positions[candidate.key]; exists {
 			if betterMemory(candidate.scoredRec, selected.values[i].scoredRec) {
 				selected.values[i] = candidate

@@ -18,6 +18,7 @@ type MemorySource struct {
 type MemoryMetadata struct {
 	Scope   string         `json:"scope,omitempty"`
 	Sources []MemorySource `json:"sources,omitempty"`
+	Origin  string         `json:"origin,omitempty"`
 }
 
 func memoryVisible(r MemoryRecord, thread string) bool {
@@ -107,7 +108,7 @@ func (ms *MemoryStore) searchForThread(query, thread string, limit int) []Memory
 	if limit <= 0 {
 		limit = 10
 	}
-	ranked := ms.scoreActive(query, scoreOpts{useEmbedding: ms.backend != nil, thread: &thread})
+	ranked := ms.scoreActive(query, scoreOpts{useEmbedding: ms.useEmbeddings(), thread: &thread})
 	if len(ranked) > limit {
 		ranked = ranked[:limit]
 	}

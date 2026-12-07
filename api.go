@@ -191,6 +191,7 @@ func (a *APIServer) status(w http.ResponseWriter, r *http.Request) {
 		"reasoning":             status.Reasoning.String(),
 		"threads":               a.thinker.threads.Count() + 1, // +1 for main
 		"memories":              a.thinker.memory.Count(),
+		"memory":                a.thinker.memoryStatus(),
 		"paused":                status.Paused,
 		"llm_active":            status.LLMActive,
 		"execution_control":     executionStatus,
@@ -1355,6 +1356,8 @@ func (a *APIServer) configNow(w http.ResponseWriter, r *http.Request) {
 		response := map[string]any{
 			"automatic_tool_loading": a.thinker.config.GetAutomaticToolLoading(),
 			"memory_policy":          a.thinker.config.GetMemoryPolicy(),
+			"memory":                 a.thinker.config.GetMemoryConfig(),
+			"memory_settings":        a.thinker.config.MemorySettings(),
 			"directive":              a.thinker.config.GetDirective(),
 			"provider":               providerInfo,
 			"providers":              a.thinker.config.GetProviders(),
@@ -1410,6 +1413,9 @@ func (a *APIServer) configNow(w http.ResponseWriter, r *http.Request) {
 			return cfg.update(func() {
 				if body.MemoryPolicy != nil {
 					cfg.MemoryPolicy = MemoryPolicy{ExcludeThreads: append([]string(nil), body.MemoryPolicy.ExcludeThreads...)}
+				}
+				if body.Memory != nil {
+					cfg.Memory = cloneMemoryConfig(body.Memory)
 				}
 				if body.AutomaticToolLoading != nil {
 					cfg.AutomaticToolLoading = body.AutomaticToolLoading
@@ -1481,7 +1487,17 @@ func (a *APIServer) configNow(w http.ResponseWriter, r *http.Request) {
 		if body.Execution != nil && a.thinker.execution != nil {
 			a.thinker.execution.ApplyConfig(*body.Execution)
 		}
-		if body.Directive != "" || providerChanged || body.MCPServers != nil {
+		if body.Memory != nil {
+			// Agent memory tools appear or disappear with the level.
+			if a.thinker.memory != nil {
+				a.thinker.memory.embeddingsOff.Store(cfg.MemorySettings().Embeddings == MemoryEmbeddingsOff)
+			}
+			if cfg.MemorySettings().Excerpts {
+				a.thinker.startMemoryExcerpts()
+			}
+			toolsChanged = true
+		}
+		if body.Directive != "" || providerChanged || body.MCPServers != nil || body.Memory != nil {
 			a.thinker.refreshRuntimePrompt(refreshReason, toolsChanged)
 		}
 		// Bring workers in line with main and tell main what changed, in the
@@ -1584,6 +1600,7 @@ func writeJSON(w http.ResponseWriter, v any) {
 type memoryListItem struct {
 	Scope   string         `json:"scope,omitempty"`
 	Sources []MemorySource `json:"sources,omitempty"`
+	Origin  string         `json:"origin"` // which writer made it: api, agent, flush, excerpt, learner
 	Index   int            `json:"index"`
 	ID      string         `json:"id"`
 	Text    string         `json:"text"` // = MemoryRecord.Content (kept as `text` for backward UI compat)
@@ -1623,6 +1640,7 @@ func (a *APIServer) memoryList(w http.ResponseWriter, r *http.Request) {
 		out[i] = memoryListItem{
 			Scope:   r.Scope,
 			Sources: r.Sources,
+			Origin:  memoryRecordOrigin(r),
 			Index:   i,
 			ID:      r.ID,
 			Text:    r.Content,
@@ -1673,10 +1691,16 @@ func (a *APIServer) memoryUpsert(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "invalid memory scope", http.StatusBadRequest)
 			return
 		}
-		metadata = []MemoryMetadata{{Scope: *body.Scope}}
+		metadata = []MemoryMetadata{{Scope: *body.Scope, Origin: MemoryOriginAPI}}
+	}
+	// A new record always says the API wrote it. An upsert without a scope
+	// passes no metadata, so it keeps the scope and origin of what it replaces.
+	inserted := metadata
+	if inserted == nil {
+		inserted = []MemoryMetadata{{Origin: MemoryOriginAPI}}
 	}
 	if id == "" {
-		newID, err := a.thinker.memory.Remember(body.Content, body.Tags, body.Weight, metadata...)
+		newID, err := a.thinker.memory.Remember(body.Content, body.Tags, body.Weight, inserted...)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -1697,7 +1721,7 @@ func (a *APIServer) memoryUpsert(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"id": newID, "supersedes": targetID, "source_id": id, "action": "upserted"})
 		return
 	}
-	newID, err := a.thinker.memory.RememberWithID(id, body.Content, body.Tags, body.Weight, metadata...)
+	newID, err := a.thinker.memory.RememberWithID(id, body.Content, body.Tags, body.Weight, inserted...)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

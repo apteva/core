@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -141,6 +142,7 @@ type MemoryRecord struct {
 	Embedding       []float64      `json:"embedding,omitempty"`
 	Scope           string         `json:"scope,omitempty"` // empty = agent-wide (legacy); otherwise exact source thread
 	Sources         []MemorySource `json:"sources,omitempty"`
+	Origin          string         `json:"origin,omitempty"`           // which writer made it: api, agent, flush, excerpt, learner
 	ForgottenThread string         `json:"forgotten_thread,omitempty"` // durable ingestion deny marker, not a memory
 
 	// Tombstone bits.
@@ -155,6 +157,7 @@ func (r MemoryRecord) IsTombstone() bool { return r.Tombstone }
 // MemoryStore is the in-process journal owner. Append-only on disk,
 // rebuilds the active-set on load.
 type MemoryStore struct {
+	embeddingsOff    atomic.Bool // config memory.embeddings=off: keep the backend, don't use it for memory
 	history          *memoryHistory
 	normalized       map[string]string
 	embeddingMu      sync.Mutex
@@ -206,6 +209,12 @@ func NewMemoryStore(apiKey string) *MemoryStore {
 // still works either way; callers that ONLY need embeddings (RAG
 // tool indexing in api.go / thinker.go) check this to short-circuit.
 func (ms *MemoryStore) Enabled() bool { return ms.backend != nil }
+
+// useEmbeddings reports whether memory records and recall queries are
+// embedded. False with no backend, or when the agent's config turns them off.
+func (ms *MemoryStore) useEmbeddings() bool {
+	return ms != nil && ms.backend != nil && !ms.embeddingsOff.Load()
+}
 
 // migrateLegacyIfNeeded looks at the first record on disk; if it has
 // the old shape (`text` field, no `id` field), the whole file is
@@ -565,8 +574,9 @@ func (ms *MemoryStore) Remember(content string, tags []string, weight float64, m
 	}
 	if len(metadata) > 0 {
 		rec.Scope, rec.Sources = metadata[0].Scope, append([]MemorySource(nil), metadata[0].Sources...)
+		rec.Origin = metadata[0].Origin
 	}
-	if ms.backend != nil {
+	if ms.useEmbeddings() {
 		if emb, err := ms.embed(content); err == nil {
 			rec.Embedding = emb
 		}
@@ -614,8 +624,9 @@ func (ms *MemoryStore) RememberWithID(id, content string, tags []string, weight 
 	}
 	if len(metadata) > 0 {
 		rec.Scope, rec.Sources = metadata[0].Scope, append([]MemorySource(nil), metadata[0].Sources...)
+		rec.Origin = metadata[0].Origin
 	}
-	if ms.backend != nil {
+	if ms.useEmbeddings() {
 		if emb, err := ms.embed(content); err == nil {
 			rec.Embedding = emb
 		}
@@ -717,8 +728,12 @@ func (ms *MemoryStore) Supersede(oldID, content string, tags []string, weight fl
 		Supersedes: oldID,
 		Scope:      old.Scope,
 		Sources:    append([]MemorySource(nil), old.Sources...),
+		Origin:     old.Origin,
 	}
 	if len(metadata) > 0 {
+		if metadata[0].Origin != "" {
+			newRec.Origin = metadata[0].Origin
+		}
 		newRec.Scope = metadata[0].Scope
 		newRec.Sources = mergeMemorySources(newRec.Sources, metadata[0].Sources)
 	}
@@ -727,7 +742,7 @@ func (ms *MemoryStore) Supersede(oldID, content string, tags []string, weight fl
 	if old.Scope != "" && !memoryFromSource(newRec, old.Scope) {
 		newRec.Sources = append(newRec.Sources, MemorySource{ThreadID: old.Scope, EntryID: "memory:" + old.ID, Role: "memory"})
 	}
-	if ms.backend != nil {
+	if ms.useEmbeddings() {
 		if emb, err := ms.embed(content); err == nil {
 			newRec.Embedding = emb
 		}
@@ -782,7 +797,7 @@ func (ms *MemoryStore) Search(query string, limit int) []MemoryRecord {
 	if limit <= 0 {
 		limit = 10
 	}
-	scored := ms.scoreActive(query, scoreOpts{useEmbedding: ms.backend != nil})
+	scored := ms.scoreActive(query, scoreOpts{useEmbedding: ms.useEmbeddings()})
 	if len(scored) > limit {
 		scored = scored[:limit]
 	}
@@ -873,7 +888,7 @@ func (ms *MemoryStore) scoreActive(query string, opts scoreOpts) []scoredRec {
 	}
 
 	var queryEmb []float64
-	if opts.useEmbedding && ms.backend != nil {
+	if opts.useEmbedding && ms.useEmbeddings() {
 		if emb, err := ms.cachedQueryEmbedding(query); err == nil {
 			queryEmb = emb
 		}

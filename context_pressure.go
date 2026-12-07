@@ -849,6 +849,9 @@ func (t *Thinker) semanticCompactContext(reason string) (semanticCompactionResul
 		cancel()
 	}()
 
+	// Save lasting facts before the older context is replaced by its summary.
+	t.flushMemoryBeforeCompaction(ctx, t.provider, renderMessagesForSemanticCompaction(old))
+
 	started := time.Now()
 	resp, err := t.provider.Chat(ctx, prompt, model, nil, nil, nil, nil)
 	if err != nil {

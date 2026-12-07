@@ -64,6 +64,7 @@ type memoryHistory struct {
 	dir, path string
 	state     memoryHistoryState
 	loaded    bool
+	excerpts  memoryExcerpts
 }
 
 func newMemoryHistory(store *MemoryStore, config *Config) *memoryHistory {
@@ -480,6 +481,7 @@ func (h *memoryHistory) remember(args map[string]string) ToolResponse {
 	if h.store.HasID(id) {
 		return ToolResponse{Text: "already remembered: id=" + id}
 	}
+	m.Origin = MemoryOriginLearner
 	_, err = h.store.RememberWithID(id, content, splitCSV(args["tags"]), weight, m)
 	if err != nil {
 		return memoryToolError(err)
@@ -584,6 +586,7 @@ func (h *memoryHistory) mutate(args map[string]string, supersede bool) ToolRespo
 	if v := args["weight"]; v != "" {
 		_, _ = fmt.Sscanf(v, "%f", &weight)
 	}
+	m.Origin = MemoryOriginLearner
 	newID, err := h.store.Supersede(id, args["content"], splitCSV(args["tags"]), weight, args["reason"], m)
 	if err != nil {
 		return memoryToolError(err)

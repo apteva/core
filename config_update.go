@@ -11,6 +11,7 @@ import (
 type configUpdate struct {
 	AutomaticToolLoading *AutomaticToolLoadingConfig `json:"automatic_tool_loading,omitempty"`
 	MemoryPolicy         *MemoryPolicy               `json:"memory_policy,omitempty"`
+	Memory               *MemoryConfig               `json:"memory,omitempty"`
 	Directive            string                      `json:"directive,omitempty"`
 	Provider             *ProviderConfig             `json:"provider,omitempty"`
 	Providers            []ProviderConfig            `json:"providers,omitempty"`
@@ -48,6 +49,9 @@ func configUpdateChanges(cfg *Config, body configUpdate) bool {
 		}
 	}
 	if body.MemoryPolicy != nil && !reflect.DeepEqual(*body.MemoryPolicy, cfg.MemoryPolicy) {
+		return true
+	}
+	if body.Memory != nil && !reflect.DeepEqual(body.Memory, cfg.Memory) {
 		return true
 	}
 	if body.Execution != nil && !reflect.DeepEqual(*body.Execution, cfg.Execution) {
@@ -105,6 +109,10 @@ func (a *APIServer) decodeConfigUpdate(w http.ResponseWriter, r *http.Request) (
 		}
 	}
 	if err := validateMemoryPolicy(body.MemoryPolicy); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return body, false
+	}
+	if err := validateMemoryConfig(body.Memory); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return body, false
 	}

@@ -895,6 +895,7 @@ type Thinker struct {
 	toolResultHistorical map[string]bool
 	requestContext       ephemeralTurnContextState
 	memoryRecall         memoryRecallCycleState
+	memoryExcerptsOnce   sync.Once // the excerpts writer's loop, started the first time the switch is on
 	threads              *ThreadManager
 	config               *Config
 	registry             *ToolRegistry
@@ -1455,7 +1456,8 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 	t.persistPace = func(state PersistentPaceState) error {
 		return config.SetMainPace(state)
 	}
-	if config.Unconscious {
+	memorySettings := config.MemorySettings()
+	if memorySettings.Learner {
 		t.unconsciousSafety = newUnconsciousSafetyState(time.Now(), fileSize("history/main.jsonl"))
 	}
 	t.threads = NewThreadManager(t)
@@ -1467,6 +1469,7 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 
 	// Register system-only tools (for unconscious thread)
 	registerSystemTools(t.registry, t.memory, config)
+	t.memory.embeddingsOff.Store(memorySettings.Embeddings == MemoryEmbeddingsOff)
 	if t.unconsciousSafety != nil {
 		t.unconsciousSafety = newUnconsciousSafetyState(time.Now(), t.memory.history.historySize())
 	}
@@ -1545,6 +1548,12 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 		if pt.ID == "unconscious" && pt.System &&
 			legacyBuiltinMemoryDirective(pt.Directive) {
 			pt.Directive = unconsciousDirectiveV2
+		}
+		// With a memory block the learner switch decides whether the learner
+		// thread comes back. Without one, a saved learner thread runs as before.
+		if pt.ID == "unconscious" && pt.System && memorySettings.Configured && !memorySettings.Learner {
+			logMsg("RESPAWN", "skipping the learner thread: memory.write.learner is off")
+			continue
 		}
 		parentID := pt.ParentID
 		ptReasoning, _ := parseReasoningLevel(pt.Reasoning)
@@ -1629,7 +1638,7 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 		}
 	}
 	// Auto-spawn unconscious thread if enabled and not already persisted
-	if config.Unconscious {
+	if memorySettings.Learner {
 		hasUnconscious := false
 		for _, pt := range persistedThreads {
 			if pt.ID == "unconscious" {
@@ -1668,7 +1677,7 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 	}
 
 	// Now start all respawned threads (parents already see their children)
-	if len(persistedThreads) > 0 || config.Unconscious {
+	if len(persistedThreads) > 0 || memorySettings.Learner {
 		t.threads.StartAll()
 	}
 
@@ -1681,8 +1690,11 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 	//      to keep sleeping.
 	//   2. Force-wake when no cycle has run in ≥ 8h — even on a quiet
 	//      instance the unconscious should iterate at least that often.
-	if config.Unconscious {
+	if memorySettings.Learner {
 		go t.unconsciousSafetyFloors()
+	}
+	if memorySettings.Excerpts {
+		t.startMemoryExcerpts()
 	}
 
 	t.publishRuntimeStatus()
@@ -2968,9 +2980,12 @@ func (t *Thinker) Run() {
 			var recallMatches []MemoryRecallMatch
 			var recallSkipped []MemoryRecallSkip
 			var recallContext string
-			if t.memory != nil && t.memory.Count() > 0 && len(memQueries) > 0 {
+			if t.memory != nil && t.memory.Count() > 0 && len(memQueries) > 0 && t.config.MemorySettings().Recall {
 				memoryCandidates = len(t.memory.Active())
-				ranked := t.memory.recallIndexed(memQueries, automaticMemoryRecallMaxRecords, t.threadID)
+				// An excerpt of this thread whose text is still in front of the
+				// model would only repeat it.
+				shown := func(r MemoryRecord) bool { return r.Scope == t.threadID && excerptShownIn(r, t.messages) }
+				ranked := t.memory.recallIndexedExcept(memQueries, automaticMemoryRecallMaxRecords, shown, t.threadID)
 				recallMatches, recallSkipped, recallContext = t.memory.BuildAutomaticRecallContextDetailed(ranked)
 			}
 			t.memoryRecall.set(
