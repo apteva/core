@@ -530,7 +530,13 @@ func startRealtimeThinkerWithOutput(ctx context.Context, thinker *Thinker, provi
 	return rt, nil
 }
 
-func (rt *RealtimeThinker) prepareSession(restore bool) (*realtimeOpenAttempt, error) {
+func (rt *RealtimeThinker) prepareSession(restore bool) (attempt *realtimeOpenAttempt, err error) {
+	trace := newStepTrace()
+	defer func() {
+		if err != nil {
+			rt.reportOpenFailure(trace, err)
+		}
+	}()
 	if rt.opts.OutputConfig.Media != (RealtimeMediaConfig{}) {
 		provider, ok := rt.provider.(realtimeMediaProvider)
 		if !ok {
@@ -554,6 +560,7 @@ func (rt *RealtimeThinker) prepareSession(restore bool) (*realtimeOpenAttempt, e
 	rt.opts.Instructions, rt.opts.Tools = instructions, tools
 	opts := rt.opts
 	rt.transcriptMu.Unlock()
+	trace.mark("configuration")
 	var history []Message
 	if restore {
 		history = rt.boundedTranscript()
@@ -578,14 +585,16 @@ func (rt *RealtimeThinker) prepareSession(restore bool) (*realtimeOpenAttempt, e
 		opts.ExecutionModel = modelIDForProvider(rt.backend.provider, rt.backend.model)
 		opts.ExecutionReasoning = rt.backend.reasoning.String()
 		opts.ExecutionInstructions, opts.ExecutionTools = worker.Thinker.work.setup()
+		trace.mark("execution_worker")
 	}
 	opts.timing = timing
+	opts.openTrace = trace
 	rt.recovery.Lock()
 	previous := rt.recovery.resume
 	rt.recovery.resume = nil
 	rt.recovery.Unlock()
 	ctx, cancel := context.WithCancel(rt.ctx)
-	return &realtimeOpenAttempt{ctx: ctx, cancel: cancel, opts: opts, previous: previous, restore: restore, timing: timing, connectedAt: connectedAt, generation: nextGeneration - 1, directive: rt.directive}, nil
+	return &realtimeOpenAttempt{ctx: ctx, cancel: cancel, opts: opts, previous: previous, restore: restore, timing: timing, connectedAt: connectedAt, generation: nextGeneration - 1, directive: rt.directive, trace: trace}, nil
 }
 
 func connectRealtimeSession(provider RealtimeProvider, a *realtimeOpenAttempt) realtimeOpenResult {
@@ -619,6 +628,7 @@ func connectRealtimeSession(provider RealtimeProvider, a *realtimeOpenAttempt) r
 	if session == nil {
 		return realtimeOpenResult{attempt: a, err: errors.New("provider returned nil realtime session")}
 	}
+	a.trace.mark("session_ready")
 	return realtimeOpenResult{attempt: a, session: session, resumed: resumed, resumeErr: resumeErr}
 }
 
@@ -664,6 +674,8 @@ func (rt *RealtimeThinker) installSession(result realtimeOpenResult) error {
 		"connection_to_open_ms": float64(time.Since(connectedAt)) / float64(time.Millisecond), "provider": rt.provider.Name(),
 		"requested": realtimeRequestedSettings(opts), "applied": nil}
 	data["capabilities"] = rt.capabilities
+	data["open_steps"], data["open_total_ms"] = a.trace.stepsMS(), durationMS(a.trace.total())
+	logMsg("REALTIME", fmt.Sprintf("[%s] session opened provider=%s total=%dms steps: %s", rt.threadID, rt.provider.Name(), a.trace.total().Milliseconds(), a.trace))
 	if reporter, ok := session.(realtimeSettingsSession); ok {
 		data["applied"] = reporter.RealtimeSettings()
 		if reporter.RealtimeSettings()["source"] == "accepted_setup" {
@@ -696,6 +708,7 @@ func (rt *RealtimeThinker) openSession(restore bool) error {
 	r := connectRealtimeSession(rt.provider, a)
 	if r.err != nil {
 		a.cancel()
+		rt.reportOpenFailure(a.trace, r.err)
 		return r.err
 	}
 	return rt.installSession(r)
@@ -2204,4 +2217,21 @@ func (rt *RealtimeThinker) clearCallerInterruptedPlayback(reason string, cancelP
 		}
 	}
 	rt.interruptPlayback(reason, current, cancelProvider, requireAck)
+}
+
+// reportOpenFailure records where a session open stopped. A cancelled open is
+// reported too: a caller that gave up waiting is the case that most needs the
+// step the time went to.
+func (rt *RealtimeThinker) reportOpenFailure(trace *stepTrace, err error) {
+	stoppedAfter := trace.lastStep()
+	if stoppedAfter == "" {
+		stoppedAfter = "start"
+	}
+	logMsg("REALTIME", fmt.Sprintf("[%s] session open failed provider=%s total=%dms stopped_after=%s waited=%dms steps: %s err=%v",
+		rt.threadID, rt.provider.Name(), trace.total().Milliseconds(), stoppedAfter, trace.pending().Milliseconds(), trace, err))
+	rt.emit("realtime.session_open_failed", map[string]any{
+		"provider": rt.provider.Name(), "error": err.Error(), "error_class": realtimeErrorClass(err),
+		"open_steps": trace.stepsMS(), "open_total_ms": durationMS(trace.total()),
+		"stopped_after": stoppedAfter, "waited_ms": durationMS(trace.pending()),
+	})
 }

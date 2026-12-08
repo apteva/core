@@ -174,6 +174,7 @@ func openAICompatibleRealtimeSession(ctx context.Context, opts RealtimeSessionOp
 	if err != nil {
 		return nil, fmt.Errorf("realtime dial: %w", err)
 	}
+	opts.openTrace.mark("transport_connected")
 
 	s := &openaiRealtimeSession{
 		conn: conn, events: make(chan RealtimeEvent, realtimeEventBuffer),

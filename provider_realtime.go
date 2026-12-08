@@ -241,6 +241,10 @@ type RealtimeSessionOpts struct {
 	TurnDetection      RealtimeTurnDetectionConfig
 	OutputConfig       RealtimeOutputConfig
 	timing             *realtimeTiming // internal, session-scoped observer
+	// openTrace lets an adapter mark its own progress while Open is running
+	// ("transport_connected", "setup_queued"), so a slow or abandoned open
+	// shows which part of the provider handshake it stopped in. May be nil.
+	openTrace *stepTrace
 	// RestoreHistory asks immutable providers to accept an initial history seed.
 	// Fresh sessions must not synthesize an empty completed conversation turn.
 	RestoreHistory           bool

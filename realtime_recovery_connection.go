@@ -17,6 +17,7 @@ type realtimeOpenAttempt struct {
 	connectedAt time.Time
 	generation  int
 	directive   string
+	trace       *stepTrace
 }
 type realtimeOpenResult struct {
 	attempt        *realtimeOpenAttempt
@@ -72,6 +73,7 @@ func (rt *RealtimeThinker) finishOpening(r realtimeOpenResult) {
 	rt.opening = nil
 	if r.err != nil {
 		a.cancel()
+		rt.reportOpenFailure(a.trace, r.err)
 		rt.openFailed(r.err)
 		return
 	}

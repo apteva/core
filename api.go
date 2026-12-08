@@ -793,6 +793,17 @@ func (a *APIServer) spawnThread(w http.ResponseWriter, r *http.Request, id strin
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	// One line per spawn request with the time each step took, so a slow or
+	// failed start can be attributed without reproducing it.
+	trace := newStepTrace()
+	outcome, failure := "rejected", ""
+	defer func() {
+		line := fmt.Sprintf("spawn %s outcome=%s realtime=%t ephemeral=%t total=%dms steps: %s", id, outcome, body.Realtime, body.Ephemeral, trace.total().Milliseconds(), trace)
+		if failure != "" {
+			line += " err=" + failure
+		}
+		logMsg("API", line)
+	}()
 	// Realtime threads keep the directive they started with for the length
 	// of a call, so only ordinary threads follow main automatically.
 	inheritMain := body.Directive == "" && !body.Realtime
@@ -812,6 +823,7 @@ func (a *APIServer) spawnThread(w http.ResponseWriter, r *http.Request, id strin
 			writeThreadEventQueueError(w, err)
 			return
 		}
+		outcome = "exists"
 		resp := map[string]any{
 			"status":    "exists",
 			"id":        id,
@@ -969,20 +981,26 @@ func (a *APIServer) spawnThread(w http.ResponseWriter, r *http.Request, id strin
 			writeJSON(w, resp)
 			return
 		}
+		outcome, failure = "create_failed", err.Error()
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	trace.mark("create")
 	if err := a.persistAPIThread(id, body.Ephemeral); err != nil {
+		outcome, failure = "persist_failed", err.Error()
 		a.rollbackAPICreatedThread(id)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	trace.mark("persist")
 	eventResult, err := a.thinker.threads.QueueEvents(id, normalizedEvents)
 	if err != nil {
+		outcome, failure = "events_failed", err.Error()
 		a.rollbackAPICreatedThread(id)
 		writeThreadEventQueueError(w, err)
 		return
 	}
+	trace.mark("events")
 	// Publish a bridge token only after a persistent thread has crossed its
 	// durability boundary (or immediately for an explicitly ephemeral one).
 	// This avoids leaking a token — or unregistering an existing thread's live
@@ -991,10 +1009,15 @@ func (a *APIServer) spawnThread(w http.ResponseWriter, r *http.Request, id strin
 		audioToken = registerAudioBridge(id, opts.AudioIn, opts.AudioOut, opts.AudioControl)
 	}
 	if err := a.thinker.threads.Start(id); err != nil {
+		trace.mark("start")
+		outcome, failure = "start_failed", err.Error()
 		a.rollbackAPICreatedThread(id)
+		trace.mark("rollback")
 		http.Error(w, "start thread: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	trace.mark("start")
+	outcome = "created"
 	resp := map[string]any{"status": "created", "id": id}
 	if body.Events != nil {
 		resp["events"] = threadEventsResponse(eventResult)

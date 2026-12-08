@@ -355,6 +355,7 @@ func openGoogleRealtimeSession(ctx context.Context, provider *GoogleRealtimeProv
 		// net/url errors can contain the credential-bearing websocket URL.
 		return nil, fmt.Errorf("google-realtime dial: %s", strings.ReplaceAll(err.Error(), endpoint.String(), "[endpoint]"))
 	}
+	opts.openTrace.mark("transport_connected")
 	inputRate := opts.AudioInRate
 	if inputRate == 0 {
 		inputRate = 16000
@@ -371,6 +372,7 @@ func openGoogleRealtimeSession(ctx context.Context, provider *GoogleRealtimeProv
 		sessionID:         googleRealtimeSessionSequence.Add(1),
 	}
 	s.outbox <- realtimeOutboundFrame{op: ws.OpText, data: setup}
+	opts.openTrace.mark("setup_queued")
 	s.lifecycle.start(s.events, s.readLoop, s.writeLoop, s.pingLoop)
 	go func() {
 		select {
