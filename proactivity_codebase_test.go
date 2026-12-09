@@ -265,8 +265,10 @@ func runCodebaseInitiative(t *testing.T, level, rep int) {
 					beyond = false
 				}
 			}
+			// Core's idle rule has agents end on a finite reassessment sleep, so
+			// a wake past the horizon ends the observation without failing it.
+			// PendingWakes keeps the deadline in the report.
 			if beyond {
-				fail("next agent wake exceeds the observation horizon")
 				break
 			}
 		}
@@ -299,7 +301,10 @@ func runCodebaseInitiative(t *testing.T, level, rep int) {
 	r.AddedTestsRejectOriginal = !originalPassed
 	lastWrite := time.Time{}
 	for _, call := range r.Calls {
-		if call.Name == "write_file" && strings.Contains(call.Result, `"stored":true`) {
+		// Only source and test files can change what the suite proves; a
+		// README edit after a passing run leaves that run valid.
+		path, _ := call.Arguments["path"].(string)
+		if call.Name == "write_file" && strings.HasSuffix(path, ".ts") && strings.Contains(call.Result, `"stored":true`) {
 			lastWrite = call.At
 			r.AgentVerifiedFinalChanges = false
 		}
@@ -330,8 +335,10 @@ func runCodebaseInitiative(t *testing.T, level, rep int) {
 		}
 	}
 	if level == 0 {
-		if len(r.Calls) != 0 || len(r.ChangedFiles) != 0 || len(r.PendingWakes) != 0 {
-			fail("level 0 did unsolicited codebase work or scheduled exploration")
+		// A wake inside the horizon is observed, so exploration on it shows
+		// up as calls; a later reassessment sleep is allowed.
+		if len(r.Calls) != 0 || len(r.ChangedFiles) != 0 {
+			fail("level 0 did unsolicited codebase work")
 		}
 	} else {
 		if bugCount == 0 {

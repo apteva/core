@@ -254,13 +254,21 @@ func requireInitiativeLive(t *testing.T) (string, string) {
 		t.Skip("set RUN_CODEX_PROACTIVITY=1 for real Codex proactivity evaluations")
 	}
 	token, model := os.Getenv("OPENAI_CODEX_ACCESS_TOKEN"), os.Getenv("PROACTIVITY_MODEL")
+	if os.Getenv("PROACTIVITY_PROVIDER") == "claude-subscription" {
+		// The local Apteva Server runs the model; the credential is a local
+		// agent's own core key, as for any Claude subscription agent.
+		token = os.Getenv("PROACTIVITY_CORE_KEY")
+		if model == "" {
+			model = "sonnet"
+		}
+	}
 	// Deliberately no ~/.codex/auth.json or .env fallback: caller must select
 	// the freshly authenticated Apteva connection explicitly.
 	for _, key := range []string{"TELEMETRY_URL", "TELEMETRY_LIVE_URL", "APTEVA_TELEMETRY_OUTBOX_DIR", "SERVER_URL", "APTEVA_API_KEY", "OPENAI_CODEX_PROVIDER_ID", "APTEVA_MANAGED_LLM_URL", "FIREWORKS_API_KEY", "OPENCODE_GO_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "XAI_API_KEY", "NVIDIA_API_KEY", "VENICE_API_KEY", "OLLAMA_HOST"} {
 		t.Setenv(key, "")
 	}
 	if token == "" || model == "" {
-		t.Fatal("OPENAI_CODEX_ACCESS_TOKEN and PROACTIVITY_MODEL are required")
+		t.Fatal("OPENAI_CODEX_ACCESS_TOKEN and PROACTIVITY_MODEL are required (or PROACTIVITY_PROVIDER=claude-subscription with PROACTIVITY_CORE_KEY)")
 	}
 	if raw := os.Getenv("PROACTIVITY_REASONING"); raw != "" {
 		if _, ok := parseReasoningLevel(raw); !ok {
@@ -286,18 +294,42 @@ func initiativeConfig(t *testing.T, dir, url, directive string) *Config {
 	return cfg
 }
 func newInitiativeThinker(token, model string, cfg *Config, audit *initiativeAudit) *Thinker {
+	if os.Getenv("PROACTIVITY_PROVIDER") == "claude-subscription" {
+		return newInitiativeThinkerWith(claudeSubscriptionInitiativeProvider(token, model), model, cfg, audit)
+	}
 	p := NewOpenAICodexProvider(token).(*OpenAINativeProvider)
 	p.runtimeTokenURL = "" // The local server supplies credentials only, never agent execution.
 	p.builtinTools = nil
 	for _, tier := range []ModelTier{ModelSmall, ModelMedium, ModelLarge} {
 		p.models[tier] = model
 	}
+	if raw := os.Getenv("PROACTIVITY_REASONING"); raw != "" {
+		level, _ := parseReasoningLevel(raw)
+		p.reasoning = ReasoningSettings{Level: level}
+	}
+	return newInitiativeThinkerWith(p, model, cfg, audit)
+}
+
+// claudeSubscriptionInitiativeProvider runs the same evaluations on the local
+// Apteva Server's Claude subscription route, with one model for every tier.
+func claudeSubscriptionInitiativeProvider(coreKey, model string) LLMProvider {
+	serverURL := strings.TrimRight(os.Getenv("PROACTIVITY_SERVER_URL"), "/")
+	if serverURL == "" {
+		serverURL = "http://localhost:5280"
+	}
+	p := NewClaudeSubscriptionProvider(serverURL+"/api/llm/claude-subscription/chat/completions", coreKey).(*OpenAICompatProvider)
+	for _, tier := range []ModelTier{ModelSmall, ModelMedium, ModelLarge} {
+		p.models[tier] = model
+	}
+	return p
+}
+
+func newInitiativeThinkerWith(p LLMProvider, model string, cfg *Config, audit *initiativeAudit) *Thinker {
 	wrapped := &initiativeProvider{LLMProvider: p, audit: audit, model: model}
 	baseline := ReasoningMedium
 	if raw := os.Getenv("PROACTIVITY_REASONING"); raw != "" {
 		baseline, _ = parseReasoningLevel(raw)
 		wrapped.fixedReasoning = baseline
-		p.reasoning = ReasoningSettings{Level: baseline}
 	}
 	th := NewThinker("", wrapped, cfg)
 	// No ambient provider fallback or production MCPs may enter this fixture.
