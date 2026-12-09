@@ -177,6 +177,7 @@ func (p *OpenAIRealtimeProvider) openLiveSession(ctx context.Context, opts Realt
 	if err != nil {
 		return nil, fmt.Errorf("OpenAI Live dial: %w", err)
 	}
+	opts.openTrace.mark("transport_connected")
 	s := &openaiLiveSession{openaiRealtimeSession: &openaiRealtimeSession{
 		writeTimeout: 250 * time.Millisecond, conn: conn, events: make(chan RealtimeEvent, realtimeEventBuffer), outbox: make(chan realtimeOutboundFrame, realtimeOutboxBuffer), audioOutbox: make(chan realtimeOutboundFrame, 8), done: make(chan struct{}),
 		timing: opts.timing, providerName: "openai-realtime", settings: map[string]any{"source": "session_started", "model": opts.Model, "voice": opts.Voice, "delegation": "client", "speech_guard": opts.OutputConfig.SpeechGuard.continuousPolicy()},
@@ -189,6 +190,7 @@ func (p *OpenAIRealtimeProvider) openLiveSession(ctx context.Context, opts Realt
 	s.settings["sample_rate"] = s.media.rate()
 	s.guard.config = opts.OutputConfig.SpeechGuard.continuousPolicy()
 	s.outbox <- realtimeOutboundFrame{op: ws.OpText, data: payload}
+	opts.openTrace.mark("setup_queued")
 	s.lifecycle.start(s.events, s.readLiveLoop, s.writeLoop, s.pingLoop, s.flushLiveSpeech)
 	go func() {
 		select {
