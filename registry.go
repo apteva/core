@@ -57,16 +57,20 @@ func normalizeWakeOnResultPolicy(v any) WakeOnResultPolicy {
 
 // ToolDef defines a tool available to threads.
 type ToolDef struct {
-	schemaHash     string
-	native         NativeTool
-	Name           string
-	Description    string // human-readable
-	Syntax         string // example usage
-	Rules          string // usage rules for the prompt
-	Core           bool   // always in prompt (pace, send, done, evolve, search_tools)
-	MainOnly       bool   // only for main thread (spawn, kill)
-	ThreadOnly     bool   // only for sub-threads, not main (reply)
-	SystemOnly     bool   // only for system threads (unconscious)
+	schemaHash  string
+	native      NativeTool
+	Name        string
+	Description string // human-readable
+	Syntax      string // example usage
+	Rules       string // usage rules for the prompt
+	Core        bool   // always in prompt (pace, send, done, evolve, search_tools)
+	MainOnly    bool   // only for main thread (spawn, kill)
+	ThreadOnly  bool   // only for sub-threads, not main (reply)
+	SystemOnly  bool   // only for system threads (unconscious)
+	// Available, when set, switches the tool on and off at runtime from the
+	// agent's config. system is true for a system thread. A tool that is not
+	// available is absent from the prompt and from the tools the model gets.
+	Available      func(system bool) bool
 	MCP            bool   // provided by an MCP server — hidden from the per-turn tool list until loaded (search_tools, a call, or a pin)
 	MCPLocalName   string // immutable raw MCP tools/call name
 	MCPServer      string // name of the MCP server that provides this tool
@@ -207,24 +211,9 @@ func (tr *ToolRegistry) registerDefaults() {
 		},
 	})
 
-	// remember is intentionally not model-facing. Memory writes belong to the
-	// platform-managed unconscious thread; the MemoryStore implementation
-	// remains available to that internal path.
-	/*
-		tr.Register(&ToolDef{
-			Name:        "remember",
-			Description: "Store a fact for future turns. Prefix with a tag: [preference] [correction] [decision] [fact] [user]. Write memories that match FUTURE queries (include the tool, the target, the outcome). Remember liberally; skip transient in-flight state.",
-			Syntax:      `[[remember text="[preference] exec: user OK with shell commands on their own server"]]`,
-			Core:        true,
-			InputSchema: map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"text": map[string]any{"type": "string", "description": "Memory text, typically prefixed with a bracketed tag like [preference], [correction], [decision], [fact], [user]."},
-				},
-				"required": []string{"text"},
-			},
-		})
-	*/
+	// The agent's own memory tools (remember, forget, memory_search) are
+	// registered with the memory store in registerAgentMemoryTools and switched
+	// by the agent's memory level.
 
 	// Main-only tools
 	tr.Register(&ToolDef{
@@ -439,6 +428,9 @@ func (tr *ToolRegistry) CoreDocsSummary(includeMainOnly bool, includeSystemOnly 
 		if tool.SystemOnly && !sysOnly {
 			continue
 		}
+		if tool.Available != nil && !tool.Available(sysOnly) {
+			continue
+		}
 		names = append(names, tool.Name)
 	}
 	if len(names) == 0 {
@@ -469,6 +461,9 @@ func (tr *ToolRegistry) CoreDocs(includeMainOnly bool, includeSystemOnly ...bool
 			continue
 		}
 		if tool.SystemOnly && !sysOnly {
+			continue
+		}
+		if tool.Available != nil && !tool.Available(sysOnly) {
 			continue
 		}
 		sb.WriteString(fmt.Sprintf("  %s — %s\n", tool.Name, tool.Description))
@@ -616,6 +611,9 @@ func (tr *ToolRegistry) nativeToolsLocked(allowlist, active map[string]bool, def
 func toolVisible(tool *ToolDef, allowlist, active map[string]bool, includeSystemOnly ...bool) bool {
 	sysOnly := len(includeSystemOnly) > 0 && includeSystemOnly[0]
 	if tool.SystemOnly && !sysOnly {
+		return false
+	}
+	if tool.Available != nil && !tool.Available(sysOnly) {
 		return false
 	}
 	if allowlist != nil {

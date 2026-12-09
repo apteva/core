@@ -110,6 +110,7 @@ type ProviderConfig struct {
 type Config struct {
 	ParentReports        []PendingParentReport       `json:"parent_reports,omitempty"`
 	MemoryPolicy         MemoryPolicy                `json:"memory_policy,omitempty"`
+	Memory               *MemoryConfig               `json:"memory,omitempty"` // memory level and its switches; nil keeps the pre-level behaviour
 	AutomaticToolLoading *AutomaticToolLoadingConfig `json:"automatic_tool_loading,omitempty"`
 	RuntimeSequence      uint64                      `json:"runtime_sequence,omitempty"`
 	mu                   sync.RWMutex
@@ -181,6 +182,9 @@ func (c *Config) load() error {
 		return err
 	}
 	if err := validateMemoryPolicy(&c.MemoryPolicy); err != nil {
+		return err
+	}
+	if err := validateMemoryConfig(c.Memory); err != nil {
 		return err
 	}
 	if err := validateExecutionControl(c.Execution); err != nil {
@@ -259,6 +263,7 @@ func (c *Config) restore(data []byte) {
 	c.Directive = restored.Directive
 	c.Unconscious = restored.Unconscious
 	c.MemoryPolicy = restored.MemoryPolicy
+	c.Memory = restored.Memory
 	c.RealtimeEnabled = restored.RealtimeEnabled
 	c.RealtimeVoice = restored.RealtimeVoice
 	c.RealtimeVoiceMCP = restored.RealtimeVoiceMCP

@@ -233,6 +233,7 @@ func (t *Thinker) recoverOversizedRequest(ctx context.Context, provider LLMProvi
 		}
 		// Serialize complete text/state after bulky payloads were archived. Unlike
 		// excerpt-based compaction, this never silently drops the middle of a note.
+		t.flushMemoryBeforeCompaction(ctx, provider, renderMessagesForSemanticCompaction(old))
 		summary, err := t.summarizeRecoveryPrefix(ctx, provider, old)
 		if err != nil {
 			return nil, err

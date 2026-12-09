@@ -1,8 +1,107 @@
 # Agent memory
 
-Core retains the existing append-only memory journal and cached, indexed
-automatic recall. The background unconscious now consolidates eligible retained
-thread histories, not just the last 50 lines of main.
+Core keeps one append-only memory journal per agent and cached, indexed
+automatic recall. Which writers add to it is set by the memory level below.
+The background learner (`unconscious`) consolidates eligible retained thread
+histories.
+
+## Memory levels
+
+How much an agent does with memory is one setting. Every level uses the same
+journal (`memory.jsonl`), the same record shape, the same recall ranking and
+the same forget rules. A level only decides which writers may add records and
+how a thread reads them back, so changing it changes no stored data.
+
+```json
+{"memory": {"level": "notes+flush"}}
+```
+
+| Level | Writers | Readers | Extra model calls |
+| --- | --- | --- | --- |
+| `off` | management API | none | none |
+| `notes` | + the agent (`remember`, `forget`) | automatic recall, `memory_search` | none |
+| `notes+flush` | + a flush when context is compacted | same | one per compaction |
+| `retrieval` | + excerpts of new history | same | none (embedding calls only) |
+| `learning` | + the background learner thread | same | a second thread |
+
+Each level includes the ones above it. Single switches can override a level:
+
+```json
+{"memory": {
+  "level": "learning",
+  "write": {"explicit": true, "flush": true, "excerpts": false, "learner": true},
+  "read": {"recall": true, "search": true},
+  "scope": "thread",
+  "embeddings": "auto"
+}}
+```
+
+- `scope` is where a record saved by the agent or by a flush is visible:
+  `thread` (the saving thread only, the default) or `agent` (every thread).
+- `embeddings: "off"` keeps memory on word matching even when an embedding
+  backend is configured.
+- A config with no `memory` block behaves as before levels existed: automatic
+  recall on, the learner on when `unconscious` is true, no agent memory tools.
+- `unconscious: true` still turns the learner on, unless `write.learner` says
+  otherwise. A `memory` block without a `level` changes only what it names.
+- `memory_policy.exclude_threads` and forgotten sources apply to every writer.
+- The block is accepted by `PUT /config` and takes effect at once, except the
+  learner thread, which starts and stops with the process.
+
+`GET /status` reports the level, each switch, what retrieval runs on
+(`embeddings via <backend>` or `lexical only`), the number of active records
+per writer, whether the learner is running, and a notice when a switch cannot
+take effect. Every record carries `origin`: `api`, `agent`, `flush`, `excerpt`
+or `learner`. Records written before the field existed are read as `learner`
+when the learner wrote them and `api` otherwise.
+
+### The agent's tools (`notes`)
+
+`remember(content, tags?, replaces?)` saves one fact. Core sets the scope, the
+source and the origin from the calling thread; the model supplies only the text
+and labels. The same statement saved twice by one thread is one record.
+`replaces` supersedes a memory the same thread saved earlier.
+`forget(id, reason)` removes one. Both reach only records saved from the
+calling thread by the agent or by a flush; records from the API or the learner
+can be read but not changed. System threads and excluded threads cannot save.
+
+`memory_search(query, limit?)` returns the records the calling thread may see,
+ranked like automatic recall. The learner keeps its own use of the same tool,
+bound to the history batch it is reviewing.
+
+### Flush at compaction (`notes+flush`)
+
+When a thread's older context is about to be replaced by a summary (context
+pressure, or recovery from a rejected request), Core makes one call on the
+small model over that older context and asks for the facts that should still be
+known in later conversations. Each returned fact becomes a record with origin
+`flush`. A fact the thread can already see word for word is not stored again,
+and one flush stores at most 20 records. A failed or unreadable answer stores
+nothing and never fails the compaction.
+
+Compaction is rare: a conversation that never fills its context is never
+flushed. The agent's own `remember` covers that case.
+
+### Excerpts (`retrieval`)
+
+Once a minute Core reads conversation history written since its last pass
+(user and assistant text of eligible threads; no tool output), groups it into
+passages of at most 1,600 characters, embeds each passage and stores it as a
+record with origin `excerpt`, tag `excerpt`, weight 0.3, the source thread as
+scope, the history entries as sources, and the time it was said. No model
+decides what is kept. It works on differences at both ends:
+
+- Only history not processed before is read (`memory-excerpts.json`, and the
+  sources of excerpts already in the journal).
+- A passage the store already holds word for word is not stored again.
+- Recall leaves out an excerpt of the calling thread whose lines are all still
+  present, word for word, in that thread's live messages.
+
+The weight keeps a curated note ahead of a raw excerpt with the same match.
+Excerpts need an embedding backend; without one none are stored and `/status`
+says so. They have their own bound of 2,000 records, after which the oldest
+are dropped. An excerpt repeats what was said, including things corrected
+later; only the agent, a flush or the learner can supersede a wrong record.
 
 ## Learning from experience
 
@@ -36,7 +135,8 @@ query; ordinary successful tool continuations retain the current memory block.
 Business rejection in a successful tool result is interpreted from historical
 evidence by the memory thread, rather than a new hardcoded domain classifier.
 
-Background learning requires the existing `unconscious` setting. It is limited
+Background learning requires the learner writer (`memory.level: learning`, or
+the older `unconscious` setting). It is limited
 to retained histories and existing source-thread memory scopes. A cold context
 for the same owner can recall its durable lessons; an unrelated conversation
 cannot inherit them automatically. Existing explicit management publication,
