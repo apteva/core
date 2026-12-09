@@ -60,9 +60,11 @@ source, tests, tool receipts, model exchanges, pending wakes, and failures are
 retained in per-case reports. Each case has a four-minute observation horizon
 and the shared 40-request model budget. A pending wake beyond the horizon is
 reported as unobserved continuation, rather than waiting for hours.
-The strict live test also flags that unresolved final wake state. Report coding
-outcomes separately from scheduling failures: a completed, verified patch can
-coexist with an unnecessary timer left armed by the coordinator.
+Since Core's idle rule asks agents to end on a finite reassessment sleep, such
+a wake is recorded in the report and is not a failure. A wake inside the horizon
+is observed: at level 0 any codebase call on it fails the case. Only writes to
+`.ts` files reset the "ran passing tests after the last change" check, so a
+README edit after a passing run does not.
 
 The automatic feature checks support several ordinary API shapes. A different
 useful feature or unfamiliar API requires reviewing the saved source and adding
@@ -72,6 +74,12 @@ the three automatically recognized feature families. Three repetitions are
 examples of behavior, not a reliability guarantee.
 
 ## Run
+
+To run on the local server's Claude subscription instead of Codex, call
+`go test` directly with `RUN_CODEX_PROACTIVITY=1`,
+`PROACTIVITY_PROVIDER=claude-subscription`, `PROACTIVITY_CORE_KEY` set to a
+running local agent's core key, and optionally `PROACTIVITY_MODEL` (default
+`sonnet`) and `PROACTIVITY_SERVER_URL` (default `http://localhost:5280`).
 
 From `core/`, using the local Apteva server's current global Codex connection:
 
