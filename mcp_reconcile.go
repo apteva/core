@@ -154,7 +154,7 @@ func (a *APIServer) reconcileMCPTransaction(desired []MCPServerConfig, commit fu
 		}
 	}
 	t.mcpServers = append(kept, staged...)
-	t.mcpCatalog = computeMCPCatalog(t.toolIndex)
+	t.loadToolDirectory()
 	reason := "mcp_configuration_changed"
 	for _, c := range desired {
 		if !toolLoadingEqual(current[c.Name], c) {

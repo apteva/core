@@ -626,7 +626,7 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 		if opts.Realtime {
 			prompt += realtimeConversationPrompt
 		}
-		if canSpawn {
+		if canSpawn && opts.Realtime {
 			prompt += formatInheritedMCPServers(opts.MCPNames)
 		}
 		if workerDirectory != nil {
@@ -634,7 +634,6 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 		}
 		return prompt + "\n\n[DIRECTIVE]\n" + currentDirective
 	}
-	threadSystemPrompt := buildThreadPrompt(id, parentID, directive)
 
 	thread := &Thread{
 		WorkMode:            opts.WorkMode,
@@ -802,9 +801,6 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 		providerPin:  providerPin,
 		builtinScope: cloneBuiltinScope(opts.BuiltinTools),
 
-		messages: []Message{
-			{Role: "system", Content: threadSystemPrompt},
-		},
 		bus:                    tm.parent.bus,
 		sub:                    sub,
 		pause:                  make(chan bool),
@@ -906,24 +902,13 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 	// Set tool handler AFTER Children is set up (handler references thread.Children)
 	thinker.handleTools = threadToolHandler(thread, tm)
 
-	// In search mode the thread's prompt lists the tools it can load, so it
-	// knows what exists without Core guessing what it needs. Realtime
-	// threads keep their scoped tools and a short prompt.
+	// Only realtime uses the short, session-specific tool prompt. Standard
+	// threads use their effective grants, including any no_spawn filtering.
 	if !opts.Realtime {
-		workerDirectory = func() string {
-			if thinker.toolIndex == nil || thinker.useEagerTools() {
-				return ""
-			}
-			directory := renderToolDirectory(computeMCPCatalog(thinker.toolIndex, thinker.catalogScope()), false)
-			if directory == "" {
-				return ""
-			}
-			return "\n\n[TOOL DIRECTORY] Tools you can load: call search_tools with a tool's name or with what you need, and it stays in your tool list.\n" + directory
-		}
-		if section := workerDirectory(); section != "" && len(thinker.messages) > 0 {
-			thinker.messages[0] = Message{Role: "system", Content: buildThreadPrompt(id, parentID, directive)}
-		}
+		thinker.loadToolDirectory()
+		workerDirectory = func() string { return thinker.directory.prompt(canSpawn) }
 	}
+	thinker.messages = []Message{{Role: "system", Content: thinker.rebuildPrompt("")}}
 
 	// Load conversation history from persistent session (for respawned threads)
 	restoredToolResultBudget, _ := thinker.historicalToolResultBudgets()
@@ -2615,6 +2600,9 @@ func (tm *ThreadManager) updateWithOptsNow(id, name, directive string, tools []s
 		thread.Thinker.presentedToolsMu.Lock()
 		thread.Thinker.presentedTools = nil
 		thread.Thinker.presentedToolsMu.Unlock()
+	}
+	if thread.Thinker.directory != nil && (result.ToolsChanged || result.MCPChanged) {
+		thread.Thinker.loadToolDirectory()
 	}
 	if thread.Thinker.rebuildPrompt != nil && len(thread.Thinker.messages) > 0 {
 		thread.Thinker.messages[0] = Message{Role: "system", Content: thread.Thinker.rebuildPrompt("")}

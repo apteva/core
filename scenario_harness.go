@@ -506,7 +506,7 @@ func newScenarioThinker(t *testing.T, apiKey, directive string, mcpServers []MCP
 
 	thinker.handleTools = mainToolHandler(thinker)
 	thinker.rebuildPrompt = func(toolDocs string) string {
-		return buildSystemPrompt(cfg.GetDirective(), thinker.registry, toolDocs, thinker.mcpServers, nil, thinker.pool, thinker.mcpCatalog)
+		return buildMainPrompt(cfg.GetDirective(), thinker.registry, nil, thinker.pool, thinker.directory)
 	}
 
 	// Mirror production MCP wiring (thinker.go::Run init): every MCP
@@ -516,14 +516,14 @@ func newScenarioThinker(t *testing.T, apiKey, directive string, mcpServers []MCP
 	// MCPNames preload — same behavior the production path now uses.
 	if len(mcpServers) > 0 {
 		thinker.mcpServers = connectAndRegisterMCP(mcpServers, thinker.registry, thinker.toolIndex, thinker.blobs)
-		thinker.mcpCatalog = computeMCPCatalog(thinker.toolIndex)
+		thinker.loadToolDirectory()
 		t.Cleanup(func() {
 			for _, s := range thinker.mcpServers {
 				s.Close()
 			}
 		})
 		// Rebuild messages[0] now that mcpServers + index are populated.
-		thinker.messages[0] = Message{Role: "system", Content: buildSystemPrompt(directive, thinker.registry, "", thinker.mcpServers, nil, pool, thinker.mcpCatalog)}
+		thinker.messages[0] = Message{Role: "system", Content: thinker.rebuildPrompt("")}
 	}
 
 	return thinker

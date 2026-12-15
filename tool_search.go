@@ -79,8 +79,8 @@ func (t *Thinker) useEagerTools() bool {
 	return isEagerMode(t.toolIndex.SchemaTokens(t.catalogScope()))
 }
 
-// catalogScope is the filter for tools this thread may use and that are not
-// explicitly deferred by their app.
+// catalogScope filters by authorization. Explicitly deferred tools are still
+// searchable and listed, but SchemaTokens excludes them from the budget.
 func (t *Thinker) catalogScope() func(IndexEntry) bool {
 	allowNoSpawn := t.threadID == "main" || t.allowNoSpawn
 	authorized := t.discoveryAuthorizedPredicate()
@@ -364,7 +364,6 @@ func (t *Thinker) prepareNativeTools(providerName string) []NativeTool {
 	}
 	t.publishActiveTools()
 
-	allowNoSpawn := t.threadID == "main" || t.allowNoSpawn
 	// Expiration is per-turn bookkeeping, not part of visibility resolution.
 	for name, until := range t.discoveredToolUntil {
 		if t.iteration > until {
@@ -387,8 +386,20 @@ func (t *Thinker) prepareNativeTools(providerName string) []NativeTool {
 	t.recordPresentedTools(tools, definitions)
 	t.lastNativeToolCount = len(tools)
 	t.lastActiveMCPCount = countActiveMCPTools(active)
-	t.lastAlwaysMCPCount = t.toolIndex.AlwaysCount(allowNoSpawn)
-	t.lastDeferredMCPCount = t.toolIndex.DeferredCount(eager, allowNoSpawn)
+	// The catalog is the authorized MCP inventory plus visible Core tools.
+	// An activated MCP schema is already in that inventory, so count it once.
+	d := t.directory
+	if d == nil {
+		d = renderToolDirectory(computeMCPCatalog(t.toolIndex, t.catalogScope()))
+	}
+	t.lastCatalogToolCount = d.total
+	for _, def := range definitions {
+		if !def.MCP {
+			t.lastCatalogToolCount++
+		}
+	}
+	t.lastAlwaysMCPCount = d.always
+	t.lastDeferredMCPCount = d.DirectoryToolCount
 	if t.work != nil {
 		instructions := ""
 		if len(t.messages) > 0 {

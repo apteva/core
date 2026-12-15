@@ -174,7 +174,7 @@ func TestToolDirectoryInPrompt(t *testing.T) {
 		t.Fatal("direct mode listed a directory for tools that are already sent")
 	}
 
-	// A directory past the cap is dropped; the per-server counts remain.
+	// Long descriptions are dropped before tool names.
 	t.Setenv("APTEVA_TOOL_SEARCH", "on")
 	var many []mcpToolDef
 	for i := 0; i < 400; i++ {
@@ -183,13 +183,13 @@ func TestToolDirectoryInPrompt(t *testing.T) {
 	huge := NewToolIndex()
 	huge.Add("huge", many, false)
 	prompt = buildSystemPrompt("d", nil, "", nil, nil, nil, computeMCPCatalog(huge))
-	if strings.Contains(prompt, "[TOOL DIRECTORY]") || !strings.Contains(prompt, "- huge (400 tools") {
-		t.Fatalf("oversized catalog was not reduced to counts")
+	if !strings.Contains(prompt, "[TOOL DIRECTORY]") || !strings.Contains(prompt, "- huge_operation_number_399\n") || strings.Contains(prompt, "Do one specific thing") {
+		t.Fatal("oversized catalog was not reduced to names")
 	}
 
 	// A thread with narrower grants lists only what it may use.
 	scoped := computeMCPCatalog(ix, func(e IndexEntry) bool { return e.Name == "tickets_tickets_get" })
-	if len(scoped) != 1 || scoped[0].ToolCount != 1 || renderToolDirectory(scoped, false) != "- tickets_tickets_get: Fetch one ticket with comments, attachments, links, and chronological history.\n" {
+	if len(scoped) != 1 || scoped[0].ToolCount != 1 || renderToolDirectory(scoped).text != directoryIntro+"- tickets_tickets_get: Fetch one ticket with comments, attachments, links, and chronological history.\n" {
 		t.Fatalf("scoped catalog = %+v", scoped)
 	}
 	if got := toolDirectorySummary("First sentence here. Second sentence.\nThird."); got != "First sentence here." {

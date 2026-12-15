@@ -306,19 +306,13 @@ const mainDirectivePersistencePrompt = `
 - When the owner revises an existing durable rule (for example 09:00 to 10:00), replace the old rule in place. Never append a second version; the obsolete value must be absent from the resulting directive.
 - For authority-based changes, copy the owner's durable intent without adding operational details they did not state. Patch only the relevant Markdown section, remove obsolete conflicts, and call evolve once for one authoritative instruction. If evolve rejects the arguments, correct them and retry once; a rejected call did not persist the instruction.`
 
-// buildSystemPrompt assembles messages[0] — the truly static portion of
-// every request. Per-turn volatile content (active threads, recalled
-// memories, RAG-retrieved candidate tools) lives in
-// buildDynamicTurnContext below and is appended to the current user
-// turn instead, so messages[0] doesn't churn between iterations and
-// the prefix cache can serve the entire system prompt + tool list +
-// historical conversation up to (but not including) the new turn.
-//
-// `servers` and `mcpCatalog` are static for the lifetime of the thread
-// (MCP connections rarely change at runtime). `extraToolDocs` is kept
-// only to avoid an awkward signature break — the production caller
-// passes "" now.
-func buildSystemPrompt(directive string, registry *ToolRegistry, extraToolDocs string, servers []MCPConn, activeThreads []ThreadInfo, pool *ProviderPool, mcpCatalog []MCPServerInfo) string {
+// buildSystemPrompt accepts a raw catalog for standalone prompt previews.
+// Running agents reuse the same scoped directory for prompts and diagnostics.
+func buildSystemPrompt(directive string, registry *ToolRegistry, _ string, _ []MCPConn, activeThreads []ThreadInfo, pool *ProviderPool, catalog []MCPServerInfo) string {
+	return buildMainPrompt(directive, registry, activeThreads, pool, renderToolDirectory(catalog))
+}
+
+func buildMainPrompt(directive string, registry *ToolRegistry, activeThreads []ThreadInfo, pool *ProviderPool, directory *toolDirectory) string {
 	coreDocs := ""
 	if registry != nil {
 		// Prefer the compact summary when the thread's provider receives
@@ -334,9 +328,6 @@ func buildSystemPrompt(directive string, registry *ToolRegistry, extraToolDocs s
 		}
 	}
 	prompt := baseSystemPrompt + mainDirectivePersistencePrompt + coreDocs
-	// extraToolDocs intentionally NOT rendered here anymore — see
-	// buildDynamicTurnContext. Kept in the signature for back-compat.
-	_ = extraToolDocs
 
 	// Realtime spawn capability — only surfaced when a realtime
 	// provider is registered. The pool's HasRealtimeProvider already
@@ -354,56 +345,7 @@ func buildSystemPrompt(directive string, registry *ToolRegistry, extraToolDocs s
 		prompt += "- Example: spawn(id=\"appointment-call\", realtime=true, voice=\"alloy\", directive=\"Handle the appointment conversation naturally. Use the available booking capability, escalate consequential ambiguity, and end when the conversation is complete.\")\n"
 	}
 
-	// Inject the lightweight MCP server catalog — names + tool counts.
-	// Wording depends on the eager-vs-discovery mode the per-turn
-	// tool-list builder will use (resolved per-turn from the same env
-	// vars + total count, so what we tell the LLM matches what we'll
-	// actually send in `tools`).
-	if len(mcpCatalog) > 0 {
-		schemaTokens := 0
-		hasExplicitPolicy := false
-		for _, info := range mcpCatalog {
-			schemaTokens += info.SchemaTokens
-			if info.AlwaysCount > 0 || info.DeferredCount > 0 {
-				hasExplicitPolicy = true
-			}
-		}
-		prompt += "\n\n[AVAILABLE MCP SERVERS]\n"
-		eager := isEagerMode(schemaTokens)
-		directory := renderToolDirectory(mcpCatalog, eager)
-		if eager && !hasExplicitPolicy {
-			// Direct: every tool's schema is in `tools` already. Telling
-			// the model to search first would cost a round trip per request.
-			prompt += "These servers are attached and ALL their tools are already in your tool list — call them directly.\n\n"
-		} else if eager {
-			prompt += "Always and automatic MCP tools are already in your tool list. Explicitly deferred tools require search_tools. Never search for a tool that is already visible.\n\n"
-		} else {
-			prompt += "Only some of these tools are in your tool list. To use any other, call search_tools with its name or with what you need; it then stays in your tool list. Never search for a tool that is already visible.\n"
-			prompt += "New workers inherit your effective delegable MCP catalog automatically and load tools the same way. Legacy tools/mcp spawn fields are strict narrowing overrides only.\n\n"
-		}
-		for _, info := range mcpCatalog {
-			autoCount := info.AutoCount
-			if counted := info.AlwaysCount + info.AutoCount + info.DeferredCount; counted < info.ToolCount {
-				// Hand-built test/legacy catalog entries only populated
-				// ToolCount. Treat the unclassified remainder as auto.
-				autoCount += info.ToolCount - counted
-			}
-			parts := make([]string, 0, 3)
-			if info.AlwaysCount > 0 {
-				parts = append(parts, fmt.Sprintf("%d always", info.AlwaysCount))
-			}
-			if autoCount > 0 {
-				parts = append(parts, fmt.Sprintf("%d automatic", autoCount))
-			}
-			if info.DeferredCount > 0 {
-				parts = append(parts, fmt.Sprintf("%d deferred", info.DeferredCount))
-			}
-			prompt += fmt.Sprintf("- %s (%d tools: %s)\n", info.Name, info.ToolCount, strings.Join(parts, ", "))
-		}
-		if directory != "" {
-			prompt += "\n[TOOL DIRECTORY] Tools you can load with search_tools:\n" + directory
-		}
-	}
+	prompt += directory.prompt(true)
 
 	// Inject available providers when multiple are configured
 	if pool != nil && pool.Count() > 1 {
@@ -413,11 +355,6 @@ func buildSystemPrompt(directive string, registry *ToolRegistry, extraToolDocs s
 		}
 		prompt += "\nUse provider=\"name\" in spawn or pace to select a specific provider. Use model=\"large|medium|small\" and reasoning=\"auto|none|minimal|low|medium|high|xhigh\" when a task needs a different model profile. Default provider: " + pool.DefaultName() + ".\n"
 	}
-
-	// activeThreads is intentionally NOT rendered here anymore — see
-	// buildDynamicTurnContext. Kept in the signature for back-compat and
-	// because some callers still pass empty slices; the body is a no-op.
-	_ = activeThreads
 
 	prompt += "\n\n[EXECUTION GUIDANCE]\nUse tool results to choose the next action. Follow the directive and request's delivery instructions. A progress update is not a completed answer. Provide the requested result before idling, or retain responsibility for genuinely pending work. Do not claim delivery without evidence. Follow the directive for when to act, ask, or wait.\n"
 
@@ -1017,17 +954,15 @@ type Thinker struct {
 	kickNextTurn            bool
 	inlineResultFingerprint string
 	inlineResultRepeats     int
-	// MCP server catalog — lightweight metadata for prompt (name +
-	// tool count). Derived from toolIndex; kept as a Thinker field
-	// for buildSystemPrompt back-compat.
-	mcpCatalog       []MCPServerInfo
-	pendingTools     sync.Map     // tool call IDs with pending async results
-	asyncToolsActive atomic.Int64 // all async registry calls, including providers without native call IDs
+	directory               *toolDirectory // scoped, stable across search activations, nil for realtime
+	pendingTools            sync.Map       // tool call IDs with pending async results
+	asyncToolsActive        atomic.Int64   // all async registry calls, including providers without native call IDs
 	// ackInboxEvents marks durable API events consumed after their user message
 	// is appended to the session journal.
 	ackInboxEvents func([]string) error
 
 	lastNativeToolCount  int
+	lastCatalogToolCount int
 	lastActiveMCPCount   int
 	lastAlwaysMCPCount   int
 	lastDeferredMCPCount int
@@ -1474,9 +1409,6 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 		t.unconsciousSafety = newUnconsciousSafetyState(time.Now(), t.memory.history.historySize())
 	}
 
-	// Rebuild system prompt now that registry exists (with core tool docs)
-	t.messages[0] = Message{Role: "system", Content: buildSystemPrompt(config.GetDirective(), t.registry, "", nil, nil, t.pool, nil)}
-
 	// Main thread hooks
 	t.handleTools = mainToolHandler(t)
 	// rebuildPrompt produces the static portion of messages[0] only.
@@ -1486,7 +1418,7 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 	// The string arg is unused; kept for back-compat with the function
 	// type signature used by sub-thread instantiation.
 	t.rebuildPrompt = func(_ string) string {
-		return buildSystemPrompt(t.config.GetDirective(), t.registry, "", t.mcpServers, nil, t.pool, t.mcpCatalog)
+		return buildMainPrompt(t.config.GetDirective(), t.registry, nil, t.pool, t.directory)
 	}
 
 	// Connect every configured MCP server up-front and register their
@@ -1497,10 +1429,9 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 	// per-thread decision, not a per-server one.
 	if len(config.MCPServers) > 0 {
 		t.mcpServers = connectAndRegisterMCP(config.MCPServers, t.registry, t.toolIndex, t.blobs)
-		t.mcpCatalog = computeMCPCatalog(t.toolIndex)
-		// Rebuild prompt with catalog
-		t.messages[0] = Message{Role: "system", Content: buildSystemPrompt(config.GetDirective(), t.registry, "", t.mcpServers, nil, t.pool, t.mcpCatalog)}
 	}
+	t.loadToolDirectory()
+	t.messages[0].Content = t.rebuildPrompt("")
 
 	// Load conversation history from persistent session
 	restoredToolResultBudget, _ := t.historicalToolResultBudgets()
@@ -2355,7 +2286,7 @@ func mainToolHandler(t *Thinker) ToolHandler {
 							addResult(fmt.Sprintf("error: persist directive: %v", err))
 						} else {
 							t.directive = d
-							t.messages[0] = Message{Role: "system", Content: buildSystemPrompt(d, t.registry, "", t.mcpServers, nil, t.pool, t.mcpCatalog)}
+							t.messages[0] = Message{Role: "system", Content: buildMainPrompt(d, t.registry, nil, t.pool, t.directory)}
 							t.resetPromptCache("directive_evolved")
 							t.logAPI(APIEvent{Type: "evolved", ThreadID: "main", Message: d})
 							if t.telemetry != nil {
@@ -2474,7 +2405,6 @@ func mainToolHandler(t *Thinker) ToolHandler {
 					// and the tool directory, same as startup-connected MCPs.
 					if t.toolIndex != nil {
 						t.toolIndex.Add(name, tools, cfg.NoSpawn, cfg.ToolLoading)
-						t.mcpCatalog = computeMCPCatalog(t.toolIndex)
 					}
 					addResult(fmt.Sprintf("connected to %s: %d tools", name, len(tools)))
 				}()
@@ -2499,7 +2429,6 @@ func mainToolHandler(t *Thinker) ToolHandler {
 							t.registry.RemoveByMCPServer(name)
 							if t.toolIndex != nil {
 								t.toolIndex.Remove(name)
-								t.mcpCatalog = computeMCPCatalog(t.toolIndex)
 							}
 							found = true
 							break
@@ -3041,6 +2970,7 @@ func (t *Thinker) Run() {
 			sections = append(sections, requestContextSection{"pacing", "[ASSIGNMENT RETURN] Return concise factual text when ready. Core forwards it to your parent and waits automatically; do not call pace or send just to finish this assignment."})
 		}
 		refreshRequestContext := recallRefreshed || hasExternalEvent || (!hadEvents && len(toolResults) == 0)
+		t.refreshToolDirectory()
 		requestMessages := t.requestContext.prepareSections(
 			t.messages,
 			sections,
@@ -3455,6 +3385,8 @@ func (t *Thinker) Run() {
 				ThreadCount:                  threadCount,
 				Message:                      thoughtLog,
 				NativeToolCount:              t.lastNativeToolCount,
+				CatalogToolCount:             t.lastCatalogToolCount,
+				DirectoryDiagnostics:         t.directory.diagnostics(),
 				ActiveMCPCount:               t.lastActiveMCPCount,
 				AlwaysMCPCount:               t.lastAlwaysMCPCount,
 				DeferredMCPCount:             t.lastDeferredMCPCount,
@@ -3640,6 +3572,12 @@ func (t *Thinker) thinkWithProviderMessages(ctx context.Context, provider LLMPro
 }
 
 func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider LLMProvider, messages []Message, tier ModelTier) (response ChatResponse, requestErr error) {
+	// A catalog can also change between retries or after request assembly.
+	t.refreshToolDirectory()
+	if t.directory != nil && len(t.messages) > 0 && len(messages) > 0 && messages[0].Role == "system" && messages[0].Content != t.messages[0].Content {
+		messages = append([]Message(nil), messages...)
+		messages[0] = t.messages[0]
+	}
 	var request *requestTrace
 	if provider != nil {
 		request = t.queueRequestTrace(provider.Name(), modelIDForProvider(provider, tier))
@@ -3676,6 +3614,7 @@ func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider 
 	} else {
 		t.recordPresentedTools(nil)
 		t.lastNativeToolCount = 0
+		t.lastCatalogToolCount = 0
 		t.lastActiveMCPCount = 0
 		t.lastAlwaysMCPCount = 0
 		t.lastDeferredMCPCount = 0
@@ -3728,7 +3667,15 @@ func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider 
 	// indefinitely slow request remains diagnosable even when no done/error
 	// event is ever produced.
 	if t.telemetry != nil {
+		diagnostics := t.directory.diagnostics()
 		t.telemetry.Emit("llm.start", t.threadID, map[string]any{
+			"tool_mode":            t.lastToolMode,
+			"native_tool_count":    t.lastNativeToolCount,
+			"catalog_tool_count":   t.lastCatalogToolCount,
+			"deferred_mcp_count":   t.lastDeferredMCPCount,
+			"directory_tool_count": diagnostics.DirectoryToolCount,
+			"directory_format":     diagnostics.DirectoryFormat,
+			"directory_chars":      diagnostics.DirectoryChars,
 			"tool_manifest_hash":   t.currentToolManifestHash(),
 			"provider":             provider.Name(),
 			"model":                modelID,
@@ -4427,7 +4374,7 @@ func (t *Thinker) reloadDirectiveNow() bool {
 
 func (t *Thinker) refreshRuntimePrompt(reason string, toolsChanged bool) bool {
 	directive := t.config.GetDirective()
-	prompt := buildSystemPrompt(directive, t.registry, "", t.mcpServers, nil, t.pool, t.mcpCatalog)
+	prompt := buildMainPrompt(directive, t.registry, nil, t.pool, t.directory)
 	oldPrompt := ""
 	if len(t.messages) > 0 {
 		oldPrompt = t.messages[0].Content

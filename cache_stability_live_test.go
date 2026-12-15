@@ -165,7 +165,7 @@ func TestIntegration_SolCacheManagedThreads(t *testing.T) {
 		catalog = append(catalog, mcpToolDef{Name: name, Description: def.Description, InputSchema: def.InputSchema, Annotations: map[string]any{"readOnlyHint": true}})
 	}
 	parent.toolIndex.Add("probe", catalog, false)
-	parent.mcpCatalog = computeMCPCatalog(parent.toolIndex)
+	parent.loadToolDirectory()
 	directive := `This is a continuing isolated read-only service. Wait for user events; never start unrequested work.
 On an explicit request naming probe_lookup or probe_receipt and request_id, call that named tool exactly once with that request_id. If its schema is absent, discover it using search_tools first in a separate discovery-only turn. Do not substitute tools.
 After its result arrives, call pace alone with sleep="24h". Put the exact request_id and exact verified_value from that result in pace's _reason. This records the verified answer and waits for another event.

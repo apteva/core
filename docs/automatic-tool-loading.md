@@ -1,5 +1,17 @@
 # Automatic tool loading
 
+See [tool discovery](tool-discovery.md) for the current schema budget,
+directory and telemetry. Only `automatic_tool_loading.workflow_tools` affects
+selection today. It pins authorized tools in discovery mode. Core preserves
+the other fields for configuration compatibility. User messages, directives
+and recalled memory no longer trigger keyword-based schema selection.
+
+## Historical implementation and validation
+
+The following selection settings and measurements describe the earlier
+automatic selector. [Replacement threads](#replacement-threads) still
+support explicit tool continuity.
+
 Automatic selections remain sticky across follow-up messages within their
 configured budgets. New selection inputs can add tools while space remains;
 explicit discovery remains available when the automatic budget is full.

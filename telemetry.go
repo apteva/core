@@ -662,10 +662,12 @@ type LLMDoneData struct {
 	// (in tokens). Comes from a static lookup keyed on the model id —
 	// see ModelContextWindow. 0 when the model isn't in the table; UI
 	// should treat 0 as "unknown" and skip percentage rendering.
-	MaxContextTokens             int    `json:"max_context_tokens,omitempty"`
-	MemoryCount                  int    `json:"memory_count"`
-	ThreadCount                  int    `json:"thread_count"`
-	Message                      string `json:"message,omitempty"`
+	MaxContextTokens int    `json:"max_context_tokens,omitempty"`
+	MemoryCount      int    `json:"memory_count"`
+	ThreadCount      int    `json:"thread_count"`
+	Message          string `json:"message,omitempty"`
+	DirectoryDiagnostics
+	CatalogToolCount             int    `json:"catalog_tool_count,omitempty"`
 	NativeToolCount              int    `json:"native_tool_count,omitempty"`
 	ActiveMCPCount               int    `json:"active_mcp_count,omitempty"`
 	AlwaysMCPCount               int    `json:"always_mcp_count,omitempty"`

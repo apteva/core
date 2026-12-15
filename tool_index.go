@@ -359,30 +359,6 @@ func toolDirectorySummary(description string) string {
 	return text
 }
 
-// renderToolDirectory lists the tools a thread in search mode can load, by
-// name with a one-line summary, so the model knows what exists without
-// holding every schema. Tools already in the tool list are left out. It
-// returns "" when the directory would exceed toolDirectoryMaxChars.
-func renderToolDirectory(catalog []MCPServerInfo, eager bool) string {
-	var b strings.Builder
-	for _, info := range catalog {
-		for _, tool := range info.Tools {
-			if tool.Always || eager && !tool.Deferred {
-				continue
-			}
-			b.WriteString("- " + tool.Name)
-			if tool.Summary != "" {
-				b.WriteString(": " + tool.Summary)
-			}
-			b.WriteString("\n")
-			if b.Len() > toolDirectoryMaxChars {
-				return ""
-			}
-		}
-	}
-	return b.String()
-}
-
 // BaselineNames returns schemas that are visible without activation for the
 // current global mode. Explicit policy wins over the global threshold:
 // always is always present, deferred always requires activation, and auto
