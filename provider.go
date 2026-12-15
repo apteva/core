@@ -371,6 +371,9 @@ type ReasoningProvider interface {
 // interface. Realtime providers are NEVER auto-detected — callers
 // must opt in explicitly via config (cfg.Providers[] + RealtimeEnabled).
 func createRealtimeProviderByName(name string) RealtimeProvider {
+	if spec, ok := voiceAdapters[name]; ok {
+		return spec.fromEnv(name)
+	}
 	switch name {
 	case "openai-realtime":
 		if key := os.Getenv("OPENAI_API_KEY"); key != "" {
@@ -392,6 +395,9 @@ func createRealtimeProviderByName(name string) RealtimeProvider {
 // known realtime provider. Used to route registration in
 // buildProviderPool without trying both factories blindly.
 func isRealtimeProviderName(name string) bool {
+	if _, ok := voiceAdapters[name]; ok {
+		return true
+	}
 	switch name {
 	case "openai-realtime", "xai-realtime", "google-realtime":
 		return true
@@ -712,7 +718,7 @@ func (pp *ProviderPool) ProviderSummary(name string) string {
 		}
 	}
 	if _, ok := p.(ReasoningProvider); ok {
-		summary += "\n    reasoning: auto none minimal low medium high xhigh"
+		summary += "\n    reasoning: auto none minimal low medium high xhigh max ultra persistent"
 	}
 	return summary
 }

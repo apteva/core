@@ -139,7 +139,7 @@ func openCodeGoReasoningEffort(model string, level ReasoningLevel) string {
 		return "medium"
 	case ReasoningHigh:
 		return "high"
-	case ReasoningXHigh:
+	case ReasoningXHigh, ReasoningMax, ReasoningUltra, ReasoningPersistent:
 		return "xhigh"
 	default:
 		return "minimal"

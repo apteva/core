@@ -5,13 +5,16 @@ import "strings"
 type ReasoningLevel string
 
 const (
-	ReasoningAuto    ReasoningLevel = "auto"
-	ReasoningNone    ReasoningLevel = "none"
-	ReasoningMinimal ReasoningLevel = "minimal"
-	ReasoningLow     ReasoningLevel = "low"
-	ReasoningMedium  ReasoningLevel = "medium"
-	ReasoningHigh    ReasoningLevel = "high"
-	ReasoningXHigh   ReasoningLevel = "xhigh"
+	ReasoningAuto       ReasoningLevel = "auto"
+	ReasoningNone       ReasoningLevel = "none"
+	ReasoningMinimal    ReasoningLevel = "minimal"
+	ReasoningLow        ReasoningLevel = "low"
+	ReasoningMedium     ReasoningLevel = "medium"
+	ReasoningHigh       ReasoningLevel = "high"
+	ReasoningXHigh      ReasoningLevel = "xhigh"
+	ReasoningMax        ReasoningLevel = "max"
+	ReasoningUltra      ReasoningLevel = "ultra"
+	ReasoningPersistent ReasoningLevel = "persistent"
 )
 
 type ReasoningSettings struct {
@@ -43,6 +46,12 @@ func parseReasoningLevel(raw string) (ReasoningLevel, bool) {
 		return ReasoningHigh, true
 	case "xhigh", "x-high", "extra_high", "extra-high":
 		return ReasoningXHigh, true
+	case "max":
+		return ReasoningMax, true
+	case "ultra":
+		return ReasoningUltra, true
+	case "persistent":
+		return ReasoningPersistent, true
 	default:
 		return ReasoningAuto, false
 	}
@@ -108,6 +117,12 @@ func reasoningQualityRank(level ReasoningLevel) int {
 		return 4
 	case ReasoningXHigh:
 		return 5
+	case ReasoningMax:
+		return 6
+	case ReasoningUltra:
+		return 7
+	case ReasoningPersistent:
+		return 8
 	default:
 		return 3
 	}
@@ -119,6 +134,14 @@ func (t *Thinker) effectiveReasoningLevel() ReasoningLevel {
 	}
 	selected := normalizeReasoningLevel(t.agentReasoning)
 	baseline := normalizeReasoningLevel(t.baselineReasoning)
+	// Read the shared setting at request time. Existing and restored auto
+	// threads follow live edits without copying an override into their state.
+	// A worker with its own configured baseline retains its own pace policy.
+	if baseline == ReasoningAuto {
+		if effort := t.config.GetReasoning(); effort != ReasoningAuto {
+			return effort
+		}
+	}
 	if t.activeWork && reasoningQualityRank(selected) < reasoningQualityRank(baseline) {
 		return baseline
 	}

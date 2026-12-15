@@ -9,6 +9,7 @@ import (
 )
 
 type configUpdate struct {
+	Reasoning            *ReasoningLevel             `json:"reasoning,omitempty"`
 	AutomaticToolLoading *AutomaticToolLoadingConfig `json:"automatic_tool_loading,omitempty"`
 	MemoryPolicy         *MemoryPolicy               `json:"memory_policy,omitempty"`
 	Memory               *MemoryConfig               `json:"memory,omitempty"`
@@ -38,6 +39,9 @@ func configUpdateChanges(cfg *Config, body configUpdate) bool {
 	}
 	cfg.mu.RLock()
 	defer cfg.mu.RUnlock()
+	if body.Reasoning != nil && *body.Reasoning != normalizeReasoningLevel(cfg.Reasoning) {
+		return true
+	}
 	if body.Directive != "" && body.Directive != cfg.Directive {
 		return true
 	}
@@ -98,6 +102,14 @@ func (a *APIServer) decodeConfigUpdate(w http.ResponseWriter, r *http.Request) (
 		return body, false
 	}
 
+	if body.Reasoning != nil {
+		level, ok := parseReasoningLevel(string(*body.Reasoning))
+		if !ok {
+			http.Error(w, "invalid reasoning", http.StatusBadRequest)
+			return body, false
+		}
+		body.Reasoning = &level
+	}
 	if err := validateAutomaticToolLoading(body.AutomaticToolLoading); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return body, false

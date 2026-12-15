@@ -108,7 +108,7 @@ func xAIReasoningEffort(model string, level ReasoningLevel) string {
 		return xAIClampReasoningEffort(model, "medium")
 	case ReasoningHigh:
 		return xAIClampReasoningEffort(model, "high")
-	case ReasoningXHigh:
+	case ReasoningXHigh, ReasoningMax, ReasoningUltra, ReasoningPersistent:
 		return xAIClampReasoningEffort(model, "xhigh")
 	default:
 		return ""

@@ -185,7 +185,7 @@ func anthropicEffort(level ReasoningLevel, model string) string {
 		return "medium"
 	case ReasoningHigh:
 		return "high"
-	case ReasoningXHigh:
+	case ReasoningXHigh, ReasoningMax, ReasoningUltra, ReasoningPersistent:
 		if is46 {
 			return "high"
 		}

@@ -18,7 +18,7 @@ type googleLiveProfile struct {
 
 func googleLiveProfileFor(model string) googleLiveProfile {
 	switch strings.TrimPrefix(strings.TrimSpace(model), "models/") {
-	case "gemini-3.8-live":
+	case "gemini-3.8-live", "gemini-4-live":
 		// Standard 3.8 supports both tool modes. Explicit blocking preserves
 		// Core's existing batch/continuation contract for the standard model.
 		return googleLiveProfile{alpha: true, omitThinking: true, toolBehavior: "BLOCKING"}
@@ -31,6 +31,12 @@ func googleLiveProfileFor(model string) googleLiveProfile {
 
 func googleLiveProfileWithOptions(opts RealtimeSessionOpts) (googleLiveProfile, error) {
 	p := googleLiveProfileFor(opts.Model)
+	if strings.TrimPrefix(opts.Model, "models/") == "gemini-4-live" {
+		switch googleLiveThinkingLevel(opts.Reasoning) {
+		case "low", "medium", "high":
+			p = googleLiveProfile{alpha: true, asyncTools: true, interactionStatus: true, toolBehavior: "NON_BLOCKING"}
+		}
+	}
 	config, err := opts.OutputConfig.normalized()
 	if err != nil {
 		return p, err
@@ -42,7 +48,7 @@ func googleLiveProfileWithOptions(opts RealtimeSessionOpts) (googleLiveProfile, 
 		}
 		p.asyncTools, p.toolBehavior = true, "NON_BLOCKING"
 	case "blocking":
-		if strings.Contains(opts.Model, "extended-thinking") {
+		if p.interactionStatus {
 			return p, fmt.Errorf("google-realtime: Extended Thinking requires async tools")
 		}
 		if p.alpha {
@@ -89,6 +95,7 @@ func googleLiveEndpoint(endpoint, model string) string {
 // Published rates per million tokens, including thinking in text output.
 // https://ai.google.dev/gemini-api/docs/pricing (September 2026)
 var googleLiveModelPricing = map[string]RealtimePricing{
+	"gemini-4-live":                     {TextInput: 0.75, TextOutput: 4.50, AudioInput: 3, AudioOutput: 12},
 	"gemini-3.1-flash-live-preview":     {TextInput: 0.75, TextOutput: 4.50, AudioInput: 3, AudioOutput: 12},
 	"gemini-3.8-live":                   {TextInput: 0.75, TextOutput: 4.50, AudioInput: 3, AudioOutput: 12},
 	"gemini-3.8-live-extended-thinking": {TextInput: 0.75, TextOutput: 4.50, AudioInput: 3, AudioOutput: 12},

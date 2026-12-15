@@ -261,6 +261,14 @@ func (p *OpenAINativeProvider) reasoningSummaryMode() string {
 }
 
 func (p *OpenAINativeProvider) requestedReasoningEffort(level ReasoningLevel, model string) string {
+	// Session catalogs can advertise newer efforts than the generic
+	// Responses API. Never forward an unadvertised extended value.
+	if caps, ok := p.modelCapabilities[model]; ok && len(caps.SupportedReasoningLevels) > 0 {
+		switch level {
+		case ReasoningXHigh, ReasoningMax, ReasoningUltra, ReasoningPersistent:
+			return level.String()
+		}
+	}
 	if normalizeReasoningLevel(level) == ReasoningXHigh && p.sessionProfile != nil && p.sessionProfile.allowXHighReasoning {
 		return "xhigh"
 	}
@@ -282,7 +290,7 @@ func openAIReasoningEffort(level ReasoningLevel, providerName, model string) str
 		return "medium"
 	case ReasoningHigh:
 		return "high"
-	case ReasoningXHigh:
+	case ReasoningXHigh, ReasoningMax, ReasoningUltra, ReasoningPersistent:
 		if openAIModelSupportsXHigh(model) || providerName == "openai-codex" {
 			return "xhigh"
 		}
@@ -501,6 +509,15 @@ func (p *OpenAINativeProvider) Chat(ctx context.Context, messages []Message, mod
 		return tracedProviderHTTP(req)
 	}
 
+	stream := func(reader io.Reader) (ChatResponse, error) {
+		result, err := p.streamResponseReady(reader, onChunk, onThinking, onToolChunk, toolReadyObserverFromContext(ctx))
+		result.RequestedReasoningEffort = p.reasoning.Level.String()
+		result.EffectiveReasoningEffort = "provider-default"
+		if reqBody.Reasoning != nil && reqBody.Reasoning.Effort != "" {
+			result.EffectiveReasoningEffort = reqBody.Reasoning.Effort
+		}
+		return result, err
+	}
 	resp, err := doRequest(body)
 	if err != nil {
 		return ChatResponse{}, err
@@ -540,7 +557,7 @@ func (p *OpenAINativeProvider) Chat(ctx context.Context, messages []Message, mod
 					logMsg("OPENAI-NATIVE", fmt.Sprintf("stream idle for %s on model=%s", streamIdleTimeout(), model))
 				})
 				defer idleBody.Close()
-				return p.streamResponseReady(idleBody, onChunk, onThinking, onToolChunk, toolReadyObserverFromContext(ctx))
+				return stream(idleBody)
 			}
 			respBody, _ = io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
@@ -570,7 +587,7 @@ func (p *OpenAINativeProvider) Chat(ctx context.Context, messages []Message, mod
 					logMsg("OPENAI-NATIVE", fmt.Sprintf("stream idle for %s on model=%s", streamIdleTimeout(), model))
 				})
 				defer idleBody.Close()
-				return p.streamResponseReady(idleBody, onChunk, onThinking, onToolChunk, toolReadyObserverFromContext(ctx))
+				return stream(idleBody)
 			}
 			respBody, _ = io.ReadAll(resp.Body)
 			_ = resp.Body.Close()
@@ -583,7 +600,7 @@ func (p *OpenAINativeProvider) Chat(ctx context.Context, messages []Message, mod
 		logMsg("OPENAI-NATIVE", fmt.Sprintf("stream idle for %s on model=%s", streamIdleTimeout(), model))
 	})
 	defer idleBody.Close()
-	return p.streamResponseReady(idleBody, onChunk, onThinking, onToolChunk, toolReadyObserverFromContext(ctx))
+	return stream(idleBody)
 }
 
 func (p *OpenAINativeProvider) buildAPITools(_ string, tools []NativeTool) []any {

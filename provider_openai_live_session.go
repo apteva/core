@@ -168,19 +168,26 @@ func (p *OpenAIRealtimeProvider) openLiveSession(ctx context.Context, opts Realt
 		return nil, err
 	}
 	endpoint := strings.TrimSuffix(p.endpoint, "/realtime") + "/live/sessions"
-	header := http.Header{"Authorization": []string{"Bearer " + p.apiKey}}
+	return dialDuplexSession(ctx, opts, "openai-realtime", endpoint, p.apiKey, payload)
+}
+
+func dialDuplexSession(ctx context.Context, opts RealtimeSessionOpts, provider, endpoint, key string, payload []byte) (*openaiLiveSession, error) {
+	header := http.Header{"Authorization": []string{"Bearer " + key}}
 	if opts.SafetyIdentifier != "" {
 		header.Set("OpenAI-Safety-Identifier", opts.SafetyIdentifier)
 	}
 	dialer := ws.Dialer{Timeout: 10 * time.Second, Header: ws.HandshakeHeaderHTTP(header)}
-	conn, _, _, err := dialer.Dial(ctx, endpoint)
+	conn, br, _, err := dialer.Dial(ctx, endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("OpenAI Live dial: %w", err)
+		return nil, fmt.Errorf("%s live dial: %w", provider, err)
 	}
 	opts.openTrace.mark("transport_connected")
+	if br != nil {
+		conn = &voiceBufferedConn{conn, br}
+	}
 	s := &openaiLiveSession{openaiRealtimeSession: &openaiRealtimeSession{
 		writeTimeout: 250 * time.Millisecond, conn: conn, events: make(chan RealtimeEvent, realtimeEventBuffer), outbox: make(chan realtimeOutboundFrame, realtimeOutboxBuffer), audioOutbox: make(chan realtimeOutboundFrame, 8), done: make(chan struct{}),
-		timing: opts.timing, providerName: "openai-realtime", settings: map[string]any{"source": "session_started", "model": opts.Model, "voice": opts.Voice, "delegation": "client", "speech_guard": opts.OutputConfig.SpeechGuard.continuousPolicy()},
+		timing: opts.timing, providerName: provider, settings: map[string]any{"source": "session_started", "model": opts.Model, "voice": opts.Voice, "delegation": "client", "speech_guard": opts.OutputConfig.SpeechGuard.continuousPolicy()},
 	}, ready: make(chan error, 1), instructions: opts.Instructions, tools: opts.Tools}
 	s.execution = openaiLiveExecution{reasoning: opts.ExecutionReasoning, enabled: opts.ExecutionMode == "provider", notify: make(chan struct{}, 1), pending: map[string]bool{}, submitted: map[string]bool{}, inputHashes: map[[32]byte]bool{}}
 	s.media = opts.OutputConfig.Media
@@ -259,6 +266,9 @@ func (s *openaiLiveSession) readLiveLoop() {
 			s.emitControl(RealtimeEvent{Type: RealtimeEventError, Err: realtimeAdapterError(RealtimeErrorProtocol, fmt.Errorf("invalid Live event: %w", err))})
 			continue
 		}
+		if s.providerName == "alibaba-model-studio-realtime" {
+			normalizeQwenEvent(&e, data)
+		}
 		s.translateLive(e)
 		if e.Type == "session.closed" {
 			return
@@ -322,7 +332,7 @@ func (s *openaiLiveSession) translateLive(e openaiLiveEvent) {
 			s.emitControl(RealtimeEvent{Type: RealtimeEventSessionEnded, CloseReason: e.Reason, Terminal: e.Reason == "content" || e.Reason == "remote_hangup", ObservedAt: now})
 		}
 	case "error":
-		err := fmt.Errorf("OpenAI Live %s: %s", e.Error.Code, e.Error.Message)
+		err := fmt.Errorf("%s Live %s: %s", s.providerName, e.Error.Code, e.Error.Message)
 		select {
 		case s.ready <- err:
 		default:

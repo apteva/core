@@ -235,7 +235,7 @@ func applyPaceArgs(t *Thinker, args map[string]string) (string, error) {
 	if rawReasoning := reasoningArgValue(args); rawReasoning != "" {
 		r, ok := parseReasoningLevel(rawReasoning)
 		if !ok {
-			return "", fmt.Errorf("invalid reasoning %q (use auto, none, minimal, low, medium, high, or xhigh)", rawReasoning)
+			return "", fmt.Errorf("invalid reasoning %q (use auto, none, minimal, low, medium, high, xhigh, max, ultra, or persistent)", rawReasoning)
 		}
 		nextReasoning = r
 		parts = append(parts, "reasoning="+r.String())

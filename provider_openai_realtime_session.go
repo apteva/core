@@ -35,6 +35,8 @@ type realtimeOutboundFrame struct {
 // The outbox is never closed: Close signals done and closes the connection,
 // eliminating the enqueue-vs-close send-on-closed-channel race.
 type openaiRealtimeSession struct {
+	lastMeteredAt     time.Time
+	onEvent           func(*openaiRealtimeEvent)
 	audioOutFormat    AudioFormat
 	audioOutRate      int
 	writeTransport    func(realtimeOutboundFrame, time.Duration) error
@@ -68,6 +70,9 @@ type openaiRealtimeSession struct {
 }
 
 type openAICompatibleRealtimeConfig struct {
+	meterSessionTime         bool
+	omitModelQuery           bool
+	onEvent                  func(*openaiRealtimeEvent)
 	providerName             string
 	apiKey                   string
 	endpoint                 string
@@ -159,7 +164,9 @@ func openAICompatibleRealtimeSession(ctx context.Context, opts RealtimeSessionOp
 		return nil, fmt.Errorf("realtime endpoint: %w", err)
 	}
 	query := endpoint.Query()
-	query.Set("model", model)
+	if !config.omitModelQuery {
+		query.Set("model", model)
+	}
 	endpoint.RawQuery = query.Encode()
 
 	header := http.Header{"Authorization": []string{"Bearer " + config.apiKey}}
@@ -170,17 +177,20 @@ func openAICompatibleRealtimeSession(ctx context.Context, opts RealtimeSessionOp
 		Timeout: 10 * time.Second,
 		Header:  ws.HandshakeHeaderHTTP(header),
 	}
-	conn, _, _, err := dialer.Dial(ctx, endpoint.String())
+	conn, br, _, err := dialer.Dial(ctx, endpoint.String())
 	if err != nil {
 		return nil, fmt.Errorf("realtime dial: %w", err)
 	}
 	opts.openTrace.mark("transport_connected")
 
+	if br != nil {
+		conn = &voiceBufferedConn{conn, br}
+	}
 	s := &openaiRealtimeSession{
 		conn: conn, events: make(chan RealtimeEvent, realtimeEventBuffer),
 		outbox: make(chan realtimeOutboundFrame, realtimeOutboxBuffer), done: make(chan struct{}),
 		timing:       opts.timing,
-		providerName: config.providerName, buildConfigurationUpdate: config.buildConfigurationUpdate,
+		providerName: config.providerName, buildConfigurationUpdate: config.buildConfigurationUpdate, onEvent: config.onEvent,
 		itemPhases:             make(map[string]string),
 		audioInBytesPerSecond:  audioBytesPerSecond(opts.AudioInFmt, opts.AudioInRate),
 		audioOutFormat:         opts.AudioOutFmt,
@@ -198,6 +208,9 @@ func openAICompatibleRealtimeSession(ctx context.Context, opts RealtimeSessionOp
 		return nil, err
 	}
 	s.settings = compatibleRealtimeSettings(opts, config.providerName, sessUpdate)
+	if config.meterSessionTime {
+		s.lastMeteredAt = time.Now()
+	}
 	s.outbox <- realtimeOutboundFrame{op: ws.OpText, data: sessUpdate}
 
 	s.lifecycle.start(s.events, s.readLoop, s.writeLoop, s.pingLoop)
@@ -351,6 +364,9 @@ func (s *openaiRealtimeSession) readLoop() {
 }
 
 func (s *openaiRealtimeSession) translate(event *openaiRealtimeEvent) {
+	if s.onEvent != nil {
+		s.onEvent(event)
+	}
 	at := s.receivedAt
 	if at.IsZero() {
 		at = time.Now()
@@ -408,11 +424,11 @@ func (s *openaiRealtimeSession) translate(event *openaiRealtimeEvent) {
 		base.providerReadStartedAt, base.providerReadReturnedAt = s.readStartedAt, s.readReturnedAt
 		base.providerDeltaDurationMS = float64(len(pcm)) * 1000 / audioBytesPerSecond(s.audioOutFormat, s.audioOutRate)
 		s.emitAudio(base)
-	case "response.output_audio_transcript.delta", "response.output_text.delta", "response.text.delta":
+	case "response.output_audio_transcript.delta", "response.audio_transcript.delta", "response.output_text.delta", "response.text.delta":
 		base.Type, base.Transcript, base.Final = RealtimeEventTranscriptOutput, event.Delta, false
 		base.TranscriptDelta = true
 		s.emitAudio(base)
-	case "response.output_audio_transcript.done":
+	case "response.output_audio_transcript.done", "response.audio_transcript.done":
 		base.Type, base.Transcript, base.Final = RealtimeEventTranscriptOutput, event.Transcript, true
 		s.emitControl(base)
 	case "response.output_text.done":
@@ -467,6 +483,10 @@ func (s *openaiRealtimeSession) translate(event *openaiRealtimeEvent) {
 			base.Usage.AudioOutputSeconds = float64(s.audioOutBytes.Swap(0)) / s.audioOutBytesPerSecond
 		}
 		base.Usage.TextInputMessages = int(s.textInputMessages.Swap(0))
+		if !s.lastMeteredAt.IsZero() {
+			base.Usage.SessionSeconds = at.Sub(s.lastMeteredAt).Seconds()
+			s.lastMeteredAt = at
+		}
 		s.emitControl(base)
 	case "rate_limits.updated":
 		base.Type = RealtimeEventRateLimits

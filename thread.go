@@ -1451,7 +1451,7 @@ func threadToolHandler(thread *Thread, tm *ThreadManager) ToolHandler {
 				if rawReasoning := reasoningArgValue(call.Args); rawReasoning != "" {
 					parsed, ok := parseReasoningLevel(rawReasoning)
 					if !ok {
-						emitResult(call, fmt.Sprintf("error: invalid reasoning %q (use auto, none, minimal, low, medium, high, or xhigh)", rawReasoning))
+						emitResult(call, fmt.Sprintf("error: invalid reasoning %q (use auto, none, minimal, low, medium, high, xhigh, max, ultra, or persistent)", rawReasoning))
 						toolNames = append(toolNames, call.Raw)
 						continue
 					}

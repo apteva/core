@@ -92,9 +92,9 @@ func TestXAIRealtimeTranslatesCumulativeTranscriptionAndAccountsDuration(t *test
 func TestXAIRealtimePricingUsesDurationAndTextMessages(t *testing.T) {
 	provider := NewXAIRealtimeProvider("test")
 	cost := calculateCostForRealtimeProvider(provider, "grok-voice-latest", RealtimeUsage{
-		AudioInputSeconds: 60, AudioOutputSeconds: 30, TextInputMessages: 2,
+		SessionSeconds: 60, AudioInputSeconds: 60, AudioOutputSeconds: 30, TextInputMessages: 2,
 	})
-	if want := 0.083; math.Abs(cost-want) > 1e-12 {
+	if want := 0.088; math.Abs(cost-want) > 1e-12 {
 		t.Fatalf("cost=%v want=%v", cost, want)
 	}
 }

@@ -44,7 +44,12 @@ func (p *XAIRealtimeProvider) Models() map[ModelTier]string {
 	return out
 }
 
-func (p *XAIRealtimeProvider) Pricing(string) RealtimePricing {
+func (p *XAIRealtimeProvider) Pricing(model string) RealtimePricing {
+	// With server VAD, Grok Voice 3 bills elapsed session time, including
+	// silence. Input and output audio may overlap.
+	if model == "grok-voice-3.0" || model == "grok-voice-latest" {
+		return RealtimePricing{SessionPerMinute: 0.08, TextInputPerMessage: 0.004}
+	}
 	return RealtimePricing{
 		AudioInputPerMinute:  0.05,
 		AudioOutputPerMinute: 0.05,
@@ -68,6 +73,7 @@ func (p *XAIRealtimeProvider) applyRealtimeConfig(config ProviderConfig) {
 func (p *XAIRealtimeProvider) Open(ctx context.Context, opts RealtimeSessionOpts) (RealtimeSession, error) {
 	return openAICompatibleRealtimeSession(ctx, opts, openAICompatibleRealtimeConfig{
 		providerName:       p.Name(),
+		meterSessionTime:   true,
 		apiKey:             p.apiKey,
 		endpoint:           p.endpoint,
 		defaultVoice:       p.DefaultVoice(),

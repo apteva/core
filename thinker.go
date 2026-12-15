@@ -354,7 +354,7 @@ func buildMainPrompt(directive string, registry *ToolRegistry, activeThreads []T
 		for _, name := range pool.Names() {
 			prompt += "- " + pool.ProviderSummary(name) + "\n"
 		}
-		prompt += "\nUse provider=\"name\" in spawn or pace to select a specific provider. Use model=\"large|medium|small\" and reasoning=\"auto|none|minimal|low|medium|high|xhigh\" when a task needs a different model profile. Default provider: " + pool.DefaultName() + ".\n"
+		prompt += "\nUse provider=\"name\" in spawn or pace to select a specific provider. Use model=\"large|medium|small\" and reasoning=\"auto|none|minimal|low|medium|high|xhigh|max|ultra|persistent\" when a task needs a different model profile. Default provider: " + pool.DefaultName() + ".\n"
 	}
 
 	prompt += "\n\n[EXECUTION GUIDANCE]\nUse tool results to choose the next action. Follow the directive and request's delivery instructions. A progress update is not a completed answer. Provide the requested result before idling, or retain responsibility for genuinely pending work. Do not claim delivery without evidence. Follow the directive for when to act, ask, or wait.\n"
@@ -2004,7 +2004,7 @@ func mainToolHandler(t *Thinker) ToolHandler {
 				if rawReasoning := reasoningArgValue(call.Args); rawReasoning != "" {
 					parsed, ok := parseReasoningLevel(rawReasoning)
 					if !ok {
-						addSpawnFailure(fmt.Errorf("invalid reasoning %q (use auto, none, minimal, low, medium, high, or xhigh)", rawReasoning))
+						addSpawnFailure(fmt.Errorf("invalid reasoning %q (use auto, none, minimal, low, medium, high, xhigh, max, ultra, or persistent)", rawReasoning))
 						toolNames = append(toolNames, call.Raw)
 						continue
 					}

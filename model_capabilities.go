@@ -65,7 +65,7 @@ func reasoningEffortForCapabilities(caps ModelCapabilities, requested string) st
 	if available[requested] {
 		return requested
 	}
-	order := []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+	order := []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
 	requestedIndex := len(order) - 1
 	for i, level := range order {
 		if level == requested {

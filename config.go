@@ -117,10 +117,11 @@ type Config struct {
 	saveMu               sync.Mutex
 	path                 string
 	loadErr              error
-	Directive            string `json:"directive"`
-	Unconscious          bool   `json:"unconscious,omitempty"`      // enable background memory consolidation thread
-	RealtimeEnabled      bool   `json:"realtime_enabled,omitempty"` // master switch for realtime (voice/audio) threads; off = main never sees the capability and spawn rejects realtime=true
-	RealtimeVoice        string `json:"realtime_voice,omitempty"`   // dashboard/default realtime voice (provider validates at session open)
+	Directive            string         `json:"directive"`
+	Reasoning            ReasoningLevel `json:"reasoning,omitempty"`
+	Unconscious          bool           `json:"unconscious,omitempty"`      // enable background memory consolidation thread
+	RealtimeEnabled      bool           `json:"realtime_enabled,omitempty"` // master switch for realtime (voice/audio) threads; off = main never sees the capability and spawn rejects realtime=true
+	RealtimeVoice        string         `json:"realtime_voice,omitempty"`   // dashboard/default realtime voice (provider validates at session open)
 	// RealtimeVoiceMCP is the operator-selected subset of attached MCP
 	// servers exposed to dashboard voice sessions. It is policy/config only;
 	// realtime execution still uses the normal thread registry and gates.
@@ -159,6 +160,13 @@ func (c *Config) load() error {
 		return fmt.Errorf("decode config: %w", err)
 	}
 
+	if c.Reasoning != "" {
+		level, ok := parseReasoningLevel(string(c.Reasoning))
+		if !ok {
+			return fmt.Errorf("invalid agent reasoning %q", c.Reasoning)
+		}
+		c.Reasoning = level
+	}
 	// Migrate legacy single Provider → Providers array
 	if c.Provider != nil && c.Provider.Name != "" && len(c.Providers) == 0 {
 		c.Provider.Default = true
@@ -262,6 +270,7 @@ func (c *Config) restore(data []byte) {
 	c.RuntimeSequence = restored.RuntimeSequence
 	c.Directive = restored.Directive
 	c.Unconscious = restored.Unconscious
+	c.Reasoning = restored.Reasoning
 	c.MemoryPolicy = restored.MemoryPolicy
 	c.Memory = restored.Memory
 	c.RealtimeEnabled = restored.RealtimeEnabled
@@ -276,6 +285,15 @@ func (c *Config) restore(data []byte) {
 	c.EventLifecycleOutbox = restored.EventLifecycleOutbox
 	c.MCPServers = restored.MCPServers
 	c.Execution = restored.Execution
+}
+
+func (c *Config) GetReasoning() ReasoningLevel {
+	if c == nil {
+		return ReasoningAuto
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return normalizeReasoningLevel(c.Reasoning)
 }
 
 func (c *Config) GetDirective() string {

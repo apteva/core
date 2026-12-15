@@ -1388,6 +1388,7 @@ func (a *APIServer) configNow(w http.ResponseWriter, r *http.Request) {
 			"mcp_servers":            mcpInfo,
 			"execution_control":      a.thinker.executionStatus(),
 			"execution_checkpoints":  a.thinker.executionCheckpointMeta(),
+			"reasoning":              a.thinker.config.GetReasoning().String(),
 			"realtime_enabled":       a.thinker.config.RealtimeEnabledFlag(),
 			"realtime_providers":     status.RealtimeProviders,
 			"realtime_voice":         a.thinker.config.GetRealtimeVoice(),
@@ -1445,6 +1446,9 @@ func (a *APIServer) configNow(w http.ResponseWriter, r *http.Request) {
 				}
 				if body.Directive != "" {
 					cfg.Directive = body.Directive
+				}
+				if body.Reasoning != nil {
+					cfg.Reasoning = *body.Reasoning
 				}
 				if body.Execution != nil {
 					cfg.Execution = *body.Execution
