@@ -355,11 +355,12 @@ type oaiContentBlock struct {
 }
 
 type oaiFunctionTool struct {
-	Type        string         `json:"type"` // "function"
-	Name        string         `json:"name"`
-	Description string         `json:"description,omitempty"`
-	Parameters  map[string]any `json:"parameters,omitempty"`
-	Strict      bool           `json:"strict"`
+	DeferLoading bool           `json:"defer_loading,omitempty"`
+	Type         string         `json:"type"` // "function"
+	Name         string         `json:"name"`
+	Description  string         `json:"description,omitempty"`
+	Parameters   map[string]any `json:"parameters,omitempty"`
+	Strict       bool           `json:"strict"`
 }
 
 // --- Streaming response types ---
@@ -405,7 +406,7 @@ func (p *OpenAINativeProvider) Chat(ctx context.Context, messages []Message, mod
 	input := p.buildInput(messages)
 
 	// Convert tools
-	apiTools := p.buildAPITools(model, tools)
+	apiTools := p.hostedAPITools(ctx, model, p.buildAPITools(model, tools))
 
 	apiTools = append(apiTools, p.configuredOpenAIBuiltins()...)
 

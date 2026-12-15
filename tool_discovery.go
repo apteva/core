@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // ToolAccessClass is conservative discovery metadata, never an execution
@@ -157,6 +158,7 @@ type DiscoveryIntentResult struct {
 	Ambiguous          map[string][]string   `json:"ambiguous_names,omitempty"`
 	priority           int
 	unavailableExact   bool
+	filteredExact      bool
 }
 
 type DiscoveryResult struct {
@@ -290,6 +292,7 @@ func (t *Thinker) discoverToolsOnce(request DiscoveryRequest) DiscoveryResult {
 	available := t.authorizedDiscoveryServers(request.AllowNoSpawn)
 	availableSet := stringSetLower(available)
 	authorized := t.discoveryAuthorizedPredicate()
+	usage := t.discoveryUsage.snapshot(result.CatalogRevision)
 	for _, intent := range request.Intents {
 		intent.Access = normalizeDiscoveryAccess(intent.Access)
 		group := DiscoveryIntentResult{Query: intent.Query, Source: intent.Source, Access: intent.Access, RequestedServers: append([]string(nil), intent.Servers...), AvailableServers: append([]string(nil), available...), priority: intent.Priority}
@@ -302,14 +305,20 @@ func (t *Thinker) discoverToolsOnce(request DiscoveryRequest) DiscoveryResult {
 		}
 		var found indexSearchResult
 		if len(intent.Servers) == 0 || len(serverScope) > 0 {
-			found = t.toolIndex.searchDetailedWithOptions(intent.Query, intent.Limit, request.AllowNoSpawn, authorized, indexSearchOptions{Servers: serverScope, Access: intent.Access, DemoteSends: intent.DemoteSends})
+			found = t.toolIndex.searchDetailedWithOptions(intent.Query, intent.Limit, request.AllowNoSpawn, authorized, indexSearchOptions{Usage: usage, Servers: serverScope, Access: intent.Access, DemoteSends: intent.DemoteSends})
+		}
+		if request.AllowSuggestions && len(request.Intents) == 1 && len(found.Hits)+len(found.Unresolved)+len(found.Ambiguous)+len(found.Suggestions) == 0 &&
+			(len(intent.Servers) == 0 || len(serverScope) > 0) && !strings.Contains(intent.Query, "_") {
+			found.Suggestions = t.semanticSuggestions(intent, request.AllowNoSpawn, serverScope)
 		}
 		group.Unresolved, group.Ambiguous = found.Unresolved, found.Ambiguous
 		for _, unresolved := range found.Unresolved {
 			if entry, ok := t.toolIndex.Get(unresolved); ok {
 				outsideServerScope := len(serverScope) > 0 && !serverScope[strings.ToLower(entry.Server)]
-				if !t.toolAuthorized(entry.Name) || outsideServerScope || intent.Access == DiscoveryAccessReadOnly && entry.Access != ToolAccessRead {
+				if !t.toolAuthorized(entry.Name) || outsideServerScope || entry.NoSpawn && !request.AllowNoSpawn {
 					group.unavailableExact = true
+				} else if intent.Access == DiscoveryAccessReadOnly && entry.Access != ToolAccessRead {
+					group.filteredExact = true
 				}
 			}
 		}
@@ -318,9 +327,13 @@ func (t *Thinker) discoverToolsOnce(request DiscoveryRequest) DiscoveryResult {
 				if suggestion && !request.AllowSuggestions {
 					continue
 				}
-				summary := entry.Description
+				summary := sanitizedMetadata(entry.Description)
 				if len(summary) > 240 {
-					summary = summary[:237] + "..."
+					end := 237
+					for !utf8.RuneStart(summary[end]) {
+						end--
+					}
+					summary = summary[:end] + "..."
 				}
 				group.Candidates = append(group.Candidates, DiscoveryToolResult{Name: entry.Name, Server: entry.Server, Access: entry.Access, Match: entry.Match, Score: entry.Score, Summary: summary, Suggestion: suggestion, WeakMatch: entry.WeakMatch, entry: entry})
 			}
@@ -409,6 +422,8 @@ func (result *DiscoveryResult) plan(t *Thinker, request DiscoveryRequest) {
 		switch {
 		case group.unavailableExact || len(group.RequestedServers) > 0 && len(stringSetLower(group.RequestedServers)) > 0 && len(intersectStrings(group.RequestedServers, group.AvailableServers)) == 0:
 			group.Coverage = "unavailable_in_scope"
+		case group.filteredExact && len(group.Candidates) == 0:
+			group.Coverage = "access_filter"
 		case len(group.Candidates) == 0:
 			group.Coverage = "lexical_miss"
 		case !loaded:

@@ -10,6 +10,9 @@ import (
 func discoveryTokens(text string) map[string]int {
 	out := map[string]int{}
 	for term, count := range indexTokens(text) {
+		if canonical, ok := actionVocabulary[term]; ok {
+			term = canonical
+		}
 		switch term {
 		case "tickets", "files", "comments", "attachments", "fields", "tools", "areas":
 			term = strings.TrimSuffix(term, "s")

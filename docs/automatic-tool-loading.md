@@ -1,7 +1,7 @@
 # Automatic tool loading
 
 See [tool discovery](tool-discovery.md) for the current schema budget,
-directory and telemetry. Only `automatic_tool_loading.workflow_tools` affects
+directory and telemetry. See the [live discovery evaluation](tool-discovery-eval.md) for current measurements. Only `automatic_tool_loading.workflow_tools` affects
 selection today. It pins authorized tools in discovery mode. Core preserves
 the other fields for configuration compatibility. User messages, directives
 and recalled memory no longer trigger keyword-based schema selection.

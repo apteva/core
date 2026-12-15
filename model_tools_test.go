@@ -189,7 +189,7 @@ func TestToolDirectoryInPrompt(t *testing.T) {
 
 	// A thread with narrower grants lists only what it may use.
 	scoped := computeMCPCatalog(ix, func(e IndexEntry) bool { return e.Name == "tickets_tickets_get" })
-	if len(scoped) != 1 || scoped[0].ToolCount != 1 || renderToolDirectory(scoped).text != directoryIntro+"- tickets_tickets_get: Fetch one ticket with comments, attachments, links, and chronological history.\n" {
+	if len(scoped) != 1 || scoped[0].ToolCount != 1 || renderToolDirectory(scoped).text != directoryIntro+"- tickets_tickets_get: Fetch one ticket with comments, attachments, links, and chronological history. (id)\n" {
 		t.Fatalf("scoped catalog = %+v", scoped)
 	}
 	if got := toolDirectorySummary("First sentence here. Second sentence.\nThird."); got != "First sentence here." {

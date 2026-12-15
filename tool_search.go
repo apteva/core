@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"sort"
 	"strconv"
@@ -108,7 +109,7 @@ func (t *Thinker) catalogScope() func(IndexEntry) bool {
 func registerSearchTool(r *ToolRegistry) {
 	r.Register(&ToolDef{
 		Name: "search_tools",
-		Description: "Search the authorized MCP catalog by capability and load matching tool schemas. Use one structured query per capability; name servers when known and set access=read_only for inspection-only work. " +
+		Description: "Search the authorized MCP catalog by capability and load matching tool schemas. Use one structured query per capability; prefer the exact directory name. Use prefer_read for a lookup. Reserve read_only for strict filtering because it excludes unclassified tools. Never perform a write for a read request. " +
 			"Compound legacy queries are split by named server so one large integration cannot crowd out another. Returns bounded matches " +
 			"with name + summary; their full schemas become available for you to call on the " +
 			"next turn. It cannot expand tools= exact grants or reach ungranted servers. Use search_tools only in a discovery-only turn: you may call multiple " +
@@ -160,6 +161,8 @@ func registerSearchTool(r *ToolRegistry) {
 // turn, so the LLM doesn't need a paragraph of description here —
 // just enough to confirm it found what it was looking for.
 type searchToolsResult struct {
+	AlreadyVisible   []string                `json:"already_visible,omitempty"`
+	Recovery         string                  `json:"recovery,omitempty"`
 	Unresolved       []string                `json:"unresolved_names,omitempty"`
 	Ambiguous        map[string][]string     `json:"ambiguous_names,omitempty"`
 	Suggestions      []searchToolHit         `json:"suggestions,omitempty"`
@@ -461,6 +464,16 @@ func (t *Thinker) evictActiveToolsLRU(limit int) {
 	}
 }
 
+func (t *Thinker) visibleCoreTool(name string) bool {
+	if t.registry == nil || !t.modelToolCallable(name, nil) {
+		return false
+	}
+	t.presentedToolsMu.RLock()
+	def := t.presentedDefinitions[name]
+	t.presentedToolsMu.RUnlock()
+	return def != nil && !def.MCP && t.registry.Get(name) == def
+}
+
 // runSearchTools executes the search and mutates t.activeTools. Used
 // by both mainToolHandler and threadToolHandler. allowNoSpawn is
 // false for sub-threads (they cannot see no_spawn-flagged servers)
@@ -544,8 +557,20 @@ func runSearchTools(t *Thinker, args map[string]string, allowNoSpawn bool) strin
 			}
 		}
 	}
+	// Direct Core tools have no entry in the MCP index. A second search
+	// for a visible name must not suggest unrelated MCP replacements.
+	var direct []string
+	pending := intents[:0]
+	for _, intent := range intents {
+		if len(intent.Servers) == 0 && intent.Access != DiscoveryAccessReadOnly && t.visibleCoreTool(intent.Query) {
+			direct = append(direct, intent.Query)
+			continue
+		}
+		pending = append(pending, intent)
+	}
+	intents = pending
 	discovery := t.discoverTools(DiscoveryRequest{Intents: intents, AllowNoSpawn: allowNoSpawn, AllowSuggestions: true, MaxTools: maxTools, MaxSchemaTokens: maxSchemaTokens, Activate: true})
-	res := searchToolsResult{Query: query, Loaded: discovery.Loaded, CatalogRevision: discovery.CatalogRevision, AvailableServers: available, Results: discovery.Results, SchemaTokens: discovery.SchemaTokens, SkippedBudget: discovery.SkippedBudget}
+	res := searchToolsResult{Query: query, AlreadyVisible: direct, Loaded: discovery.Loaded, CatalogRevision: discovery.CatalogRevision, AvailableServers: available, Results: discovery.Results, SchemaTokens: discovery.SchemaTokens, SkippedBudget: discovery.SkippedBudget}
 	if t.discoveredToolUntil == nil {
 		t.discoveredToolUntil = map[string]int{}
 	}
@@ -555,6 +580,14 @@ func runSearchTools(t *Thinker, args map[string]string, allowNoSpawn bool) strin
 	t.publishActiveTools()
 	seenHits, seenSuggestions := map[string]bool{}, map[string]bool{}
 	coverageUnavailable := false
+	filtered := false
+	t.presentedToolsMu.RLock()
+	for _, name := range res.Loaded {
+		if t.presentedTools[name] {
+			res.AlreadyVisible = append(res.AlreadyVisible, name)
+		}
+	}
+	t.presentedToolsMu.RUnlock()
 	candidates, weak := 0, 0
 	for _, group := range discovery.Results {
 		res.Unresolved = append(res.Unresolved, group.Unresolved...)
@@ -567,6 +600,7 @@ func runSearchTools(t *Thinker, args map[string]string, allowNoSpawn bool) strin
 			}
 		}
 		coverageUnavailable = coverageUnavailable || group.Coverage == "unavailable_in_scope"
+		filtered = filtered || group.Coverage == "access_filter"
 		for _, candidate := range group.Candidates {
 			candidates++
 			if candidate.WeakMatch {
@@ -584,24 +618,56 @@ func runSearchTools(t *Thinker, args map[string]string, allowNoSpawn bool) strin
 			}
 		}
 	}
-	if len(res.Hits) == 0 && len(res.Suggestions) == 0 {
-		if coverageUnavailable {
+	if len(intents) > 0 && len(res.Hits) == 0 && len(res.Suggestions) == 0 {
+		if filtered && !coverageUnavailable {
+			res.Error = "access_filter: the exact tool is in scope but lacks a read classification. No schema loaded."
+			res.Recovery = "Keep strict read-only constraints. If only inspecting metadata, use an exact-name search with prefer_read and verify the schema before any action."
+		} else if coverageUnavailable {
 			res.Error = "unavailable_in_scope: no matching tool is authorized in the requested server scope; do not substitute another operation."
 		} else {
 			res.Error = "lexical_miss: no indexed terms matched. This does not prove the capability is unavailable; refine the query once or inspect available_servers. If a refined search also misses, continue with the tools you have or report that the capability is missing instead of searching again."
 		}
-		if len(available) > 0 {
-			res.Note = "no lexical matches; available_servers: " + strings.Join(available, ", ") + "; refine the query"
-		} else {
+		if len(available) == 0 {
 			res.Note = "no MCP servers visible to this thread"
+		} else if strings.HasPrefix(res.Error, "lexical_miss") {
+			servers := make([]string, 0, min(len(available), 12))
+			for _, name := range available[:cap(servers)] {
+				servers = append(servers, directoryServer(name))
+			}
+			res.Note = "Visible MCP servers include " + strings.Join(servers, ", ") + "."
 		}
 	}
 	if candidates > 0 && weak == candidates {
 		res.NoClearMatch = true
 		res.Note = strings.TrimSpace(res.Note + " No clear match: each result covers less than half of the query's words, so none is known to do what was asked. If none fits, continue with the tools you have or report that the capability is missing; rewording the same search rarely finds another tool.")
 	}
+	if len(res.Suggestions) > 0 && res.Suggestions[0].Match == "semantic_suggestion" {
+		res.Note = "These are approximate semantic suggestions. Check the actual schemas and requested action before use."
+	}
 	if len(res.Unresolved) > 0 || len(res.Ambiguous) > 0 {
 		res.Note = strings.TrimSpace(res.Note + " Requested names were unresolved or ambiguous. Descriptive suggestions, if present, have schemas loaded for inspection but are not exact matches or equivalent replacements. Confirm their documented operation before use; do not infer that a capability is unsupported from a failed name lookup.")
+	}
+	switch {
+	case coverageUnavailable && len(res.Loaded) == 0:
+		res.Recovery = "Respect the current scope. Do not retry denied operations or substitute another tool."
+	case res.SkippedBudget > 0:
+		res.Recovery = "Some schemas did not fit. Request one exact missing name with k=1. If it still exceeds the budget, report the limitation."
+	case len(res.AlreadyVisible) > 0 && len(res.AlreadyVisible) == len(res.Loaded)+len(direct) && res.Error == "":
+		res.Recovery = "Matching schemas are already visible. Use them directly if appropriate."
+	}
+	if strings.HasPrefix(res.Error, "lexical_miss") || res.NoClearMatch {
+		// A narrower server, filter or schema budget is a different attempt.
+		fingerprint, _ := json.Marshal(intents)
+		key := promptCacheShortHash([]byte(fmt.Sprintf("%d/%d/%s", maxTools, maxSchemaTokens, strings.ToLower(string(fingerprint)))))
+		if key != "" && key == t.lastDiscoveryMiss && res.CatalogRevision == t.lastDiscoveryMissRevision {
+			if strings.HasPrefix(res.Error, "lexical_miss") {
+				res.Error = "lexical_miss: no indexed terms matched the repeated query."
+			}
+			res.Recovery = "This search already returned no clear match. Stop repeating it and report any remaining limitation."
+		}
+		t.lastDiscoveryMiss, t.lastDiscoveryMissRevision = key, res.CatalogRevision
+	} else {
+		t.lastDiscoveryMiss = ""
 	}
 	if t.telemetry != nil {
 		t.telemetry.Emit("tool.discovery", t.threadID, map[string]any{"iteration": t.iteration, "result": res})

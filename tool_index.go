@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -47,6 +48,7 @@ type IndexEntry struct {
 	NoSpawn     bool // sub-threads cannot see this tool in search
 	LoadMode    ToolLoadMode
 	Access      ToolAccessClass
+	Signature   string
 	SchemaCost  int // approximate native-schema tokens, computed once at registration
 	Match       string
 	Score       float64
@@ -55,11 +57,12 @@ type IndexEntry struct {
 	WeakMatch bool
 	// Full-description term frequencies and separate name terms are computed
 	// at registration. Descriptive ranking uses BM25 with a distinct name boost.
-	tokens       map[string]int
-	nameTokens   map[string]int
-	serverTokens map[string]int
-	schemaTokens map[string]int
-	tokenCount   int
+	tokens        map[string]int
+	nameTokens    map[string]int
+	serverTokens  map[string]int
+	schemaTokens  map[string]int
+	requiredTerms map[string]int
+	tokenCount    int
 }
 
 // NewToolIndex returns an empty index.
@@ -103,18 +106,20 @@ func (ix *ToolIndex) Add(server string, tools []mcpToolDef, noSpawn bool, loadin
 	for _, t := range tools {
 		full := server + "_" + t.Name
 		e := IndexEntry{
-			Server:       server,
-			LocalName:    t.Name,
-			Name:         full,
-			Description:  t.Description,
-			NoSpawn:      noSpawn,
-			LoadMode:     cfg.toolLoadMode(t.Name),
-			Access:       classifyToolAccess(t),
-			SchemaCost:   toolSchemaTokenCost(server+"_"+t.Name, t.Description, t.InputSchema),
-			tokens:       discoveryTokens(t.Description),
-			nameTokens:   discoveryTokens(t.Name),
-			serverTokens: discoveryTokens(server),
-			schemaTokens: schemaDiscoveryTokens(t.InputSchema),
+			Server:        server,
+			LocalName:     t.Name,
+			Name:          full,
+			Description:   t.Description,
+			NoSpawn:       noSpawn,
+			LoadMode:      cfg.toolLoadMode(t.Name),
+			Access:        classifyToolAccess(t),
+			Signature:     directorySignature(t.InputSchema),
+			SchemaCost:    toolSchemaTokenCost(server+"_"+t.Name, t.Description, t.InputSchema),
+			tokens:        discoveryTokens(t.Description),
+			nameTokens:    discoveryTokens(t.Name),
+			serverTokens:  discoveryTokens(server),
+			schemaTokens:  schemaDiscoveryTokens(t.InputSchema),
+			requiredTerms: requiredParameterTerms(t.InputSchema),
 		}
 		// Server vocabulary is a weak namespace hint, not an operation match.
 		for term := range e.serverTokens {
@@ -317,7 +322,7 @@ func computeMCPCatalog(ix *ToolIndex, scope ...func(IndexEntry) bool) []MCPServe
 		if mode != ToolLoadDeferred {
 			info.SchemaTokens += e.SchemaCost
 		}
-		info.Tools = append(info.Tools, MCPToolLine{Name: e.Name, Summary: toolDirectorySummary(e.Description), Always: mode == ToolLoadAlways, Deferred: mode == ToolLoadDeferred})
+		info.Tools = append(info.Tools, MCPToolLine{Name: e.Name, Signature: e.Signature, Summary: toolDirectorySummary(e.Description), Always: mode == ToolLoadAlways, Deferred: mode == ToolLoadDeferred})
 	}
 	names := make([]string, 0, len(byServer))
 	for name := range byServer {
@@ -345,7 +350,7 @@ const (
 // toolDirectorySummary is the first sentence of a tool's description, on one
 // line, cut to toolDirectorySummaryChars.
 func toolDirectorySummary(description string) string {
-	text := strings.Join(strings.Fields(description), " ")
+	text := sanitizedMetadata(description)
 	if end := strings.Index(text, ". "); end > 0 {
 		text = text[:end+1]
 	}
@@ -518,7 +523,7 @@ func (ix *ToolIndex) RegisterAlias(alias, canonical string) error {
 // toolNameTokens preserves qualified names, unlike descriptive tokenization.
 func toolNameTokens(query string) []string {
 	return strings.FieldsFunc(strings.ToLower(query), func(r rune) bool {
-		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-')
+		return !(unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-')
 	})
 }
 
@@ -532,6 +537,7 @@ type indexSearchResult struct {
 }
 
 type indexSearchOptions struct {
+	Usage   map[string]uint8
 	Servers map[string]bool
 	Access  DiscoveryAccess
 	// DemoteSends lowers tools that send messages outside the platform, for
@@ -679,18 +685,21 @@ func (ix *ToolIndex) searchDetailedWithOptions(query string, k int, allowNoSpawn
 		return result
 	}
 
-	var candidates []IndexEntry
+	// Pointers stay under the index read lock. Only copy the winning
+	// entries into the result, regardless of the size of the catalog.
+	candidates := make([]*IndexEntry, 0, len(ix.entries))
 	totalLength := 0
-	df := map[string]int{}
-	for _, e := range ix.entries {
-		if !allowed(e) || normalizeToolLoadMode(e.LoadMode) == ToolLoadAlways {
+	weights := make([]float64, len(terms))
+	for i := range ix.entries {
+		e := &ix.entries[i]
+		if !allowed(*e) || normalizeToolLoadMode(e.LoadMode) == ToolLoadAlways {
 			continue
 		}
 		candidates = append(candidates, e)
 		totalLength += e.tokenCount
-		for _, term := range terms {
+		for j, term := range terms {
 			if e.tokens[term] > 0 || e.nameTokens[term] > 0 || e.schemaTokens[term] > 0 || e.serverTokens[term] > 0 {
-				df[term]++
+				weights[j]++
 			}
 		}
 	}
@@ -698,30 +707,39 @@ func (ix *ToolIndex) searchDetailedWithOptions(query string, k int, allowNoSpawn
 	if len(candidates) > 0 {
 		avgLength = math.Max(1, float64(totalLength)/float64(len(candidates)))
 	}
+	for j, df := range weights {
+		weights[j] = math.Log1p((float64(len(candidates)) - df + 0.5) / (df + 0.5))
+	}
 	type scored struct {
-		entry   IndexEntry
+		entry   *IndexEntry
 		score   float64
 		matched int
 	}
 	var hits []scored
+	action := discoveryAction(terms)
 	for _, e := range candidates {
 		score := 0.0
 		matched := 0
-		for _, term := range terms {
-			if e.tokens[term] > 0 || e.nameTokens[term] > 0 || e.schemaTokens[term] > 0 || e.serverTokens[term] > 0 {
-				matched++
+		for j, term := range terms {
+			tf := float64(e.tokens[term])
+			name, schema, server := e.nameTokens[term], e.schemaTokens[term], e.serverTokens[term]
+			if tf == 0 && name == 0 && schema == 0 && server == 0 {
+				continue
 			}
-			idf := math.Log1p((float64(len(candidates)-df[term]) + 0.5) / (float64(df[term]) + 0.5))
-			if e.nameTokens[term] > 0 {
+			matched++
+			idf := weights[j]
+			if name > 0 {
 				score += 3 * idf
 			}
-			if e.schemaTokens[term] > 0 {
+			if schema > 0 {
 				score += 2 * idf
+				if e.requiredTerms[term] > 0 {
+					score += 0.5 * idf
+				}
 			}
-			if e.serverTokens[term] > 0 {
+			if server > 0 {
 				score += 0.25 * idf
 			}
-			tf := float64(e.tokens[term])
 			if tf > 0 {
 				score += idf * tf * 2.2 / (tf + 1.2*(0.25+0.75*float64(e.tokenCount)/avgLength))
 			}
@@ -731,7 +749,13 @@ func (ix *ToolIndex) searchDetailedWithOptions(query string, k int, allowNoSpawn
 		if options.Access == DiscoveryAccessPreferRead && e.Access == ToolAccessRead && score > 0 {
 			score += 1
 		}
-		if options.DemoteSends && externalSendTool(e) {
+		if score > 0 && action != "" && action == e.Access {
+			score *= 1.15
+		}
+		if successes := options.Usage[e.Name]; successes > 0 {
+			score *= 1 + float64(successes)*0.01
+		}
+		if score > 0 && options.DemoteSends && externalSendTool(*e) {
 			score /= 2
 		}
 		if score > 0 {
@@ -749,7 +773,7 @@ func (ix *ToolIndex) searchDetailedWithOptions(query string, k int, allowNoSpawn
 	}
 	out := make([]IndexEntry, len(hits))
 	for i, h := range hits {
-		out[i] = h.entry
+		out[i] = *h.entry
 		out[i].Match = "bm25"
 		out[i].Score = h.score
 		out[i].WeakMatch = len(terms) >= 2 && h.matched*2 < len(terms)
@@ -788,7 +812,7 @@ func indexTokens(s string) map[string]int {
 		out[tok]++
 	}
 	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			cur.WriteRune(r)
 		} else {
 			flush()

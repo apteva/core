@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -198,6 +199,11 @@ func executeTool(t *Thinker, call toolCall) {
 		}
 		var resp ToolResponse
 		def := call.definition
+		trackUsage := def != nil && def.MCP && os.Getenv("APTEVA_DISCOVERY_USAGE") == "1"
+		var revision uint64
+		if trackUsage {
+			revision = t.toolIndex.Revision()
+		}
 		if call.work != nil && !t.work.current(*call.work) {
 			resp = ToolResponse{Text: "Skipped: assignment changed before this operation started. Reassess the latest input.", IsError: true}
 		} else if call.resolutionError != "" {
@@ -243,6 +249,9 @@ func executeTool(t *Thinker, call toolCall) {
 			outcome = "timeout"
 		} else if ctx.Err() != nil || generation != t.toolGeneration.Load() {
 			outcome = "cancelled"
+		}
+		if trackUsage && outcome == "success" && t.registry != nil && t.registry.Get(def.Name) == def && t.toolIndex.Revision() == revision {
+			t.discoveryUsage.success(revision, def.Name)
 		}
 		call.trace.finish(outcome)
 		if generation != t.toolGeneration.Load() || t.toolContext().Err() != nil {

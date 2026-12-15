@@ -19,11 +19,21 @@ schemas determines the mode. Up to `APTEVA_DIRECT_TOOL_TOKENS` (30,000 by
 default), Core uses direct mode. `APTEVA_TOOL_SEARCH=on` forces discovery and
 `off` forces direct mode. Explicit deferral applies in both modes.
 
-The directory starts with names and short summaries. If those exceed the
-budget, Core lists names alone, then server names and counts. Overflowing
-servers share an aggregate count. The section, including search guidance
-and any server overview, stays within 16,000 UTF-8 bytes. A fully direct
-catalog needs no search guidance.
+The directory starts with canonical names, short summaries and up to four
+input names. Required fields come first. A question mark marks optional
+fields and an ellipsis indicates omitted fields. The full schema still
+governs the call. Core normalizes display text, removes control characters
+and prompt delimiters, and marks server metadata as untrusted. It never
+rewrites a dispatch identity. Unsafe names fall back to a count.
+
+The combined directory and server overview use at most 16,000 UTF-8 bytes.
+Core takes one eighth of the effective context window in bytes, with a
+768-byte floor. This approximates 1/32 of the window at four bytes per
+token. The budget refreshes on model changes. When space runs out, Core
+compresses the largest server listings first to names and then counts.
+A large server can collapse while smaller integrations retain full rows.
+If even counts overflow, an aggregate row represents the remaining servers.
+A fully direct catalog needs no search guidance.
 
 The model can use visible tools immediately. For a missing action it can
 call `search_tools` by name or capability. Core adds authorized matches to
@@ -43,6 +53,45 @@ Known names return only their requested authorized identities. A denied name nev
 The internal `Search` API consumes only ordinary matches. Unresolved-name suggestions are returned separately to the model. The live registry and existing capability checks remain authoritative for presentation and execution.
 
 Descriptive ranking uses BM25 for descriptions, a moderate local operation-name boost and a separate schema-field boost. Server vocabulary has only a small namespace weight, even when repeated in the local name. A small discovery-only vocabulary normalization handles common plurals, assignment terms and read/get/fetch terms. Canonical names are never normalized or rewritten. Repeated schema terms cannot inflate their weight, and deterministic canonical-name ordering resolves score ties.
+
+Unicode word matching and a small set of common French, Spanish, German
+and Portuguese terms help with descriptive queries. Matches in required
+input names and matches to a single requested action receive a ranking
+bonus. These signals apply only to lexical matches. Exact names keep
+precedence. User text alone never activates a tool.
+
+## Recovery and optional modes
+
+Use `prefer_read` for ordinary lookups. A strict `read_only` search requires
+a read classification and can omit legitimate unclassified readers. A
+filtered exact name returns `access_filter`. Core keeps the strict constraint
+and distinguishes this from a scope denial, lexical miss or schema budget
+limit. A repeated miss for the same query, scope and catalog revision gets a
+stop hint. This is guidance to the model. It does not impose a retry limit.
+`already_visible` covers matching active tools and exact visible Core
+functions outside the MCP index.
+
+All three experimental features default to off.
+
+| Setting | Effect |
+| --- | --- |
+| `APTEVA_DISCOVERY_USAGE=1` | Successful MCP calls add one percent per success to lexical scores, up to four percent. Counts are in memory for the current thread and catalog revision. |
+| `APTEVA_DISCOVERY_EMBED_MODEL=all-minilm` | On a single descriptive miss, send a batch of the query and up to 128 eligible names, summaries and signatures to the [local Ollama embed API](https://docs.ollama.com/api/embed) on 127.0.0.1. Set `APTEVA_DISCOVERY_EMBED_PORT` to override 11434. Ensure the model is installed locally. |
+| `APTEVA_CODEX_TOOL_SEARCH=hosted` | On `openai-codex` with `gpt-6.2-sol`, submit eligible deferred definitions to [hosted tool search](https://developers.openai.com/api/docs/guides/tools-tool-search). This sends more schema data to the provider. Core skips this path above 128 directory tools or 64 KiB of serialized deferred tools. Ordinary `search_tools` stays available. |
+
+Semantic results are labeled suggestions. Core takes at most three matches
+with cosine similarity at least 0.5. The ordinary scope, access and schema
+limits apply. If the batch is too large, the endpoint fails or it exceeds
+750 ms, the caller gets the usual lexical miss. Core makes no embedding
+request for a known, denied, ambiguous or unresolved identifier.
+
+Hosted search uses a request snapshot. Core admits new names only from
+completed server-side results, checks grants, definition identity and
+catalog revision again, and removes hosted search records from replay.
+The model receives no permission to call arbitrary deferred functions.
+Malformed results fail the request.
+
+## Configuring aliases
 
 A server may configure discovery aliases with raw local tool names as targets:
 
@@ -90,7 +139,10 @@ For native requests, compare `llm.start` and `llm.done` with the thread's
 | `native_tool_count` | Native schemas Core handed to the provider |
 | `deferred_mcp_count` | Scoped MCP tools outside the baseline for this mode, including automatic tools in discovery mode |
 | `directory_tool_count` | Tools represented by directory entries or grouped counts |
-| `directory_format` | `none`, `summaries`, `names` or `servers` |
+| `directory_format` | `none`, `summaries`, `names`, `mixed` or `servers` |
+| `directory_budget_bytes` | Shared byte limit including the optional server overview |
+| `directory_named_count` | Individually listed searchable tools |
+| `hosted_deferred_count` | Deferred definitions submitted separately on the opt-in Codex path, recorded at `llm.start` |
 | `directory_chars` | Unicode code points in the directory including its heading and guidance, excluding the optional server overview |
 
 Example — a conversation with 83 authorized tools and 21 native schemas
@@ -164,7 +216,7 @@ weak and none is an exact name, the result sets `no_clear_match` and its note
 tells the model that none of the results is known to do what was asked, and to
 continue with the tools it has or report the missing capability rather than
 rewording the same search. A lexical miss still does not claim the capability
-is unavailable, but now bounds retries to one refined search.
+is unavailable, and recommends a single refined search.
 
 A query that reads or lists something (words such as get, list, find, latest)
 and asks for no change (send, reply, create, update, delete and similar) is
@@ -192,17 +244,6 @@ both hid 62 tools in the 83-tool conversation fixture.
 | [OpenClaw Tool Search](https://docs.openclaw.ai/tools/tool-search) | The embedded harness filters by policy, sanitizes server metadata and limits its MCP directory to 4,096 bytes. It summarizes the largest servers first. | The model can use a catalog ID with `tool_describe` and `dispatch_action`. |
 | [Claude tool search](https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool) | The client submits definitions marked `defer_loading` and keeps search visible. | In server-side search, the API expands returned tool references inside the model conversation. |
 
-Two follow-up experiments would give the most useful evidence.
-
-1. Combine one very large server with two small servers. Compare Core's
-   whole-directory fallback with preserving the smaller servers' tool names
-   under the same byte cap. Measure correct first action, unnecessary searches
-   and completion rate on tasks from all three servers.
-2. Test unusual server metadata, including multiline descriptions, invisible
-   formatting characters and strings resembling prompt headings. Core
-   shortens descriptions and folds whitespace. OpenClaw also labels metadata
-   as untrusted and restricts which identifiers can appear verbatim.
-
-The local HTTP regression verifies what Core sends and what a search activates.
-A model-behavior evaluation should separately score whether a model chooses
-discovery unaided and whether the resulting tool action succeeds.
+The [live discovery evaluation](tool-discovery-eval.md) compares directory
+formats with the same model routes, Core search engine and synthetic tools.
+It also covers full-loop HTTP dispatch and optional hosted search.

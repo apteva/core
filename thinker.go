@@ -39,10 +39,11 @@ type MCPServerInfo struct {
 
 // MCPToolLine is one tool in the prompt's directory.
 type MCPToolLine struct {
-	Name     string
-	Summary  string
-	Always   bool // already in the tool list
-	Deferred bool // its app asks for it to be loaded on demand
+	Name      string
+	Summary   string
+	Signature string
+	Always    bool // already in the tool list
+	Deferred  bool // its app asks for it to be loaded on demand
 }
 
 type ModelTier int
@@ -930,7 +931,10 @@ type Thinker struct {
 	// activeToolAge tracks the iteration each active tool was last
 	// surfaced — the recency key for evictActiveToolsLRU. Lazily
 	// initialised by touchActiveTool.
-	activeToolAge map[string]int
+	activeToolAge             map[string]int
+	discoveryUsage            discoveryUsage
+	lastDiscoveryMiss         string
+	lastDiscoveryMissRevision uint64
 	// activeToolsSnapshot is the last published copy of activeTools, safe to
 	// read from other goroutines (thread tool continuity).
 	activeToolsSnapshot atomic.Pointer[[]string]
@@ -2970,7 +2974,7 @@ func (t *Thinker) Run() {
 			sections = append(sections, requestContextSection{"pacing", "[ASSIGNMENT RETURN] Return concise factual text when ready. Core forwards it to your parent and waits automatically; do not call pace or send just to finish this assignment."})
 		}
 		refreshRequestContext := recallRefreshed || hasExternalEvent || (!hadEvents && len(toolResults) == 0)
-		t.refreshToolDirectory()
+		t.refreshToolDirectory(t.provider, t.model)
 		requestMessages := t.requestContext.prepareSections(
 			t.messages,
 			sections,
@@ -3573,7 +3577,7 @@ func (t *Thinker) thinkWithProviderMessages(ctx context.Context, provider LLMPro
 
 func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider LLMProvider, messages []Message, tier ModelTier) (response ChatResponse, requestErr error) {
 	// A catalog can also change between retries or after request assembly.
-	t.refreshToolDirectory()
+	t.refreshToolDirectory(provider, tier)
 	if t.directory != nil && len(t.messages) > 0 && len(messages) > 0 && messages[0].Role == "system" && messages[0].Content != t.messages[0].Content {
 		messages = append([]Message(nil), messages...)
 		messages[0] = t.messages[0]
@@ -3652,8 +3656,16 @@ func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider 
 	}
 
 	modelID := modelIDForProvider(provider, tier)
+	hosted := t.hostedDiscovery(provider.Name(), modelID, nativeTools)
+	ctx, messages = hosted.prepare(ctx, messages)
 	messages = fileRefMessagesForModel(messages)
-	budget := estimatePreparedRequest(provider.Name(), modelID, messages, nativeTools)
+	budgetTools := nativeTools
+	hostedCount := 0
+	if hosted != nil {
+		hostedCount = len(hosted.tools)
+		budgetTools = append(nativeTools[:len(nativeTools):len(nativeTools)], hosted.tools...)
+	}
+	budget := estimatePreparedRequest(provider.Name(), modelID, messages, budgetTools)
 	if p, ok := provider.(*AnthropicProvider); ok {
 		budget.finish(p.outputTokenLimit(modelID))
 	}
@@ -3669,23 +3681,26 @@ func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider 
 	if t.telemetry != nil {
 		diagnostics := t.directory.diagnostics()
 		t.telemetry.Emit("llm.start", t.threadID, map[string]any{
-			"tool_mode":            t.lastToolMode,
-			"native_tool_count":    t.lastNativeToolCount,
-			"catalog_tool_count":   t.lastCatalogToolCount,
-			"deferred_mcp_count":   t.lastDeferredMCPCount,
-			"directory_tool_count": diagnostics.DirectoryToolCount,
-			"directory_format":     diagnostics.DirectoryFormat,
-			"directory_chars":      diagnostics.DirectoryChars,
-			"tool_manifest_hash":   t.currentToolManifestHash(),
-			"provider":             provider.Name(),
-			"model":                modelID,
-			"model_selected":       t.agentModel.String(),
-			"model_baseline":       t.baselineModel.String(),
-			"reasoning_requested":  t.effectiveReasoningLevel().String(),
-			"reasoning_selected":   normalizeReasoningLevel(t.agentReasoning).String(),
-			"reasoning_baseline":   normalizeReasoningLevel(t.baselineReasoning).String(),
-			"active_quality_floor": t.activeWork,
-			"iteration":            t.iteration,
+			"tool_mode":              t.lastToolMode,
+			"native_tool_count":      t.lastNativeToolCount,
+			"catalog_tool_count":     t.lastCatalogToolCount,
+			"deferred_mcp_count":     t.lastDeferredMCPCount,
+			"directory_tool_count":   diagnostics.DirectoryToolCount,
+			"directory_format":       diagnostics.DirectoryFormat,
+			"directory_chars":        diagnostics.DirectoryChars,
+			"directory_budget_bytes": diagnostics.DirectoryBudgetBytes,
+			"directory_named_count":  diagnostics.DirectoryNamedCount,
+			"hosted_deferred_count":  hostedCount,
+			"tool_manifest_hash":     t.currentToolManifestHash(),
+			"provider":               provider.Name(),
+			"model":                  modelID,
+			"model_selected":         t.agentModel.String(),
+			"model_baseline":         t.baselineModel.String(),
+			"reasoning_requested":    t.effectiveReasoningLevel().String(),
+			"reasoning_selected":     normalizeReasoningLevel(t.agentReasoning).String(),
+			"reasoning_baseline":     normalizeReasoningLevel(t.baselineReasoning).String(),
+			"active_quality_floor":   t.activeWork,
+			"iteration":              t.iteration,
 		})
 	}
 
@@ -3722,6 +3737,9 @@ func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider 
 	resp, err := chatProvider.Chat(ctx, messages, modelID, nativeTools, onChunk, onThinking, onToolChunk)
 	if err == nil {
 		resp, err = validateProviderToolOutput(resp)
+	}
+	if err == nil {
+		err = hosted.accept(t, nativeTools, &resp)
 	}
 	resp.Provider = provider.Name()
 	resp.Model = modelID
