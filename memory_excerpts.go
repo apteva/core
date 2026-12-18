@@ -42,10 +42,11 @@ type memoryExcerptState struct {
 }
 
 type memoryExcerpts struct {
-	mu     sync.Mutex
-	state  memoryExcerptState
-	loaded bool
-	files  map[string]excerptFileMark // history files as last processed
+	mu       sync.Mutex
+	state    memoryExcerptState
+	loaded   bool
+	seenKept int                        // size of state.Seen after its last prune
+	files    map[string]excerptFileMark // history files as last processed
 }
 
 type excerptFileMark struct {
@@ -148,16 +149,10 @@ func (h *memoryHistory) excerptPass(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	// The journal is the second record of what was processed: an entry named
-	// as the source of any excerpt ever written is never stored again, even if
-	// the checkpoint file is lost or the excerpt was dropped since.
-	excerpted := map[string]bool{}
-	for _, record := range h.store.All() {
-		if record.Origin == MemoryOriginExcerpt {
-			for _, source := range record.Sources {
-				excerpted[source.EntryID] = true
-			}
-		}
-	}
+	// as the source of an excerpt the journal holds is not stored again, even
+	// if the checkpoint file is lost. It is read only when some history file
+	// changed, not on every pass.
+	var excerpted map[string]bool
 	stored := 0
 	for _, thread := range threads {
 		info, err := os.Lstat(filepath.Join(h.dir, thread+".jsonl"))
@@ -167,6 +162,16 @@ func (h *memoryHistory) excerptPass(ctx context.Context) (int, error) {
 		mark := excerptFileMark{size: info.Size(), modTime: info.ModTime()}
 		if h.excerpts.files[thread] == mark {
 			continue
+		}
+		if excerpted == nil {
+			excerpted = map[string]bool{}
+			for _, record := range h.store.All() {
+				if record.Origin == MemoryOriginExcerpt {
+					for _, source := range record.Sources {
+						excerpted[source.EntryID] = true
+					}
+				}
+			}
 		}
 		var fresh []historyMemoryEntry
 		err = h.scan(ctx, thread, func(entry historyMemoryEntry) bool {
@@ -181,7 +186,7 @@ func (h *memoryHistory) excerptPass(ctx context.Context) (int, error) {
 			return stored, err
 		}
 		for _, passage := range buildExcerptPassages(fresh) {
-			added, err := h.storeExcerpt(thread, passage)
+			added, err := h.storeExcerpt(ctx, thread, passage)
 			if err != nil {
 				// Usually the embedding backend. Nothing of this thread is marked
 				// seen, so the next pass reads the same history again; passages
@@ -196,6 +201,7 @@ func (h *memoryHistory) excerptPass(ctx context.Context) (int, error) {
 			for _, entry := range fresh {
 				h.excerpts.state.Seen[entry.Source.EntryID] = true
 			}
+			h.excerpts.seenKept = h.pruneSeen(ctx, h.excerpts.state.Seen, h.excerpts.seenKept)
 			data, err := json.Marshal(h.excerpts.state)
 			if err != nil {
 				return stored, err
@@ -214,14 +220,17 @@ func (h *memoryHistory) excerptPass(ctx context.Context) (int, error) {
 	return stored, nil
 }
 
-func (h *memoryHistory) storeExcerpt(thread string, passage excerptPassage) (bool, error) {
+func (h *memoryHistory) storeExcerpt(ctx context.Context, thread string, passage excerptPassage) (bool, error) {
 	key, _ := json.Marshal([]any{thread, normalizeMemoryContent(passage.text)})
 	sum := sha256.Sum256(key)
 	id := "excerpt-" + hex.EncodeToString(sum[:16])
 	if h.store.HasID(id) || h.store.holdsContent(passage.text, thread) {
 		return false, nil
 	}
-	embedding, err := h.store.embed(passage.text)
+	// An excerpt is only useful with a vector, so unlike other writers this
+	// one waits for the backend. While the backend is paused the call returns
+	// at once and the pass ends.
+	embedding, err := h.store.embedGuarded(ctx, passage.text)
 	if err != nil {
 		return false, err
 	}

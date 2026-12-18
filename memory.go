@@ -3,6 +3,7 @@ package core
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -37,8 +39,12 @@ import (
 //
 // At read time the store reconstructs the "active" set: every memory
 // record whose id is NOT the IDTarget of a tombstone AND is NOT pointed
-// at by another record's Supersedes. Old records stay on disk forever
-// (audit trail); recall just skips them.
+// at by another record's Supersedes.
+//
+// Writes only ever append. Records that are no longer active are removed
+// by compaction (memory_compact.go), which rewrites the file to the active
+// records plus the forget markers when the store opens and whenever the
+// dead records outnumber the live ones.
 //
 // The runtime owns id, ts, embedding, supersede linkage, and tombstone
 // shape. The LLM (unconscious thread) owns content, tags, and weight —
@@ -67,10 +73,10 @@ const (
 	// correlation rather than useful recall evidence.
 	minEmbeddingRecallSimilarity = 0.20
 
-	// Soft target the unconscious is told about each cycle. The
-	// directive uses this to decide when to be more aggressive on
-	// drops. Not a hard cap — exceeding it doesn't lose data.
-	memorySoftTarget = 1000
+	// The journal is rewritten without its dead records once there are at
+	// least this many of them and at least as many as live records, so the
+	// file stays within about twice the size of what it holds.
+	memoryCompactMinDead = 32
 )
 
 // errMemoryDisabled — no embedding backend configured. Callers that
@@ -139,6 +145,7 @@ type MemoryRecord struct {
 	Tags            []string       `json:"tags,omitempty"`
 	Weight          float64        `json:"weight,omitempty"`
 	Supersedes      string         `json:"supersedes,omitempty"`
+	Root            string         `json:"root,omitempty"` // first id of the chain of replacements this record ends; survives compaction
 	Embedding       []float64      `json:"embedding,omitempty"`
 	Scope           string         `json:"scope,omitempty"` // empty = agent-wide (legacy); otherwise exact source thread
 	Sources         []MemorySource `json:"sources,omitempty"`
@@ -154,8 +161,8 @@ type MemoryRecord struct {
 // IsTombstone reports whether this record is a tombstone marker.
 func (r MemoryRecord) IsTombstone() bool { return r.Tombstone }
 
-// MemoryStore is the in-process journal owner. Append-only on disk,
-// rebuilds the active-set on load.
+// MemoryStore is the in-process journal owner. It appends to the journal,
+// compacts it, and rebuilds the active set on load.
 type MemoryStore struct {
 	embeddingsOff    atomic.Bool // config memory.embeddings=off: keep the backend, don't use it for memory
 	history          *memoryHistory
@@ -163,14 +170,21 @@ type MemoryStore struct {
 	embeddingMu      sync.Mutex
 	embeddingCache   map[[32]byte]embeddingCacheEntry
 	embeddingRetryAt time.Time
+	unembeddable     map[[32]byte]bool // content the backend refused; not retried in this process
+	embeddingDim     atomic.Int64      // vector length the backend last returned
 	mu               sync.RWMutex
-	records          []MemoryRecord // full sequence, in insertion order
-	byID             map[string]int // id → index in records
+	records          []MemoryRecord  // what the journal file holds, in order
+	byID             map[string]int  // id → index in records
+	roots            map[string]bool // Root of every held record; nil until first needed
+	forgotten        map[string]bool // threads with a forget marker; nil until first needed
+	compactHold      int             // after a failed compaction: dead count to wait for
 	active           map[string]MemoryRecord
 	activeOrder      []string
 	lexical          map[string]map[string]int
 	postings         map[string]map[string]bool
-	generation       uint64            // increments whenever records are appended
+	generation       uint64            // increments whenever what any thread can recall changes
+	sharedGeneration uint64            // changes every thread can see
+	scopeGeneration  map[string]uint64 // changes only one thread can see
 	backend          *embeddingBackend // nil → no embeddings, lexical-only
 	path             string
 }
@@ -202,6 +216,7 @@ func NewMemoryStore(apiKey string) *MemoryStore {
 	}
 	ms.migrateLegacyIfNeeded()
 	ms.load()
+	ms.compactAfterLoad()
 	return ms
 }
 
@@ -219,7 +234,7 @@ func (ms *MemoryStore) useEmbeddings() bool {
 // migrateLegacyIfNeeded looks at the first record on disk; if it has
 // the old shape (`text` field, no `id` field), the whole file is
 // treated as legacy and migrated in one shot:
-//  1. Rename memory.jsonl → memory.jsonl.legacy.bak
+//  1. Copy memory.jsonl → memory.jsonl.legacy.bak
 //  2. Re-read each legacy entry, write a fresh new-format record
 //     with id=ULID, ts=original time, content=text, tags=["legacy",
 //     "migrated"], weight=0.5, supersedes="".
@@ -259,33 +274,33 @@ func (ms *MemoryStore) migrateLegacyIfNeeded() {
 		return
 	}
 
-	// It's the legacy format. Migrate.
-	if err := os.Rename(ms.path, legacyMemoryBak); err != nil {
-		logMsg("MEMORY", fmt.Sprintf("legacy rename failed: %v — leaving file as-is", err))
+	// It's the legacy format. Keep a copy first, build the whole new journal
+	// in memory, then swap it in with one rename: the original file is never
+	// missing and never half-written.
+	if err := atomicWriteFile(filepath.Join(filepath.Dir(ms.path), legacyMemoryBak), data, 0600); err != nil {
+		logMsg("MEMORY", fmt.Sprintf("legacy backup failed: %v — leaving file as-is", err))
 		return
 	}
 	logMsg("MEMORY", "migrating legacy memory.jsonl → new journal format (backup at memory.jsonl.legacy.bak)")
 
-	migrated := 0
-	out, err := os.OpenFile(ms.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		logMsg("MEMORY", fmt.Sprintf("migration: failed to open new file: %v", err))
-		return
-	}
-	_ = out.Chmod(0600)
-	defer out.Close()
-	enc := json.NewEncoder(out)
-
-	dec := json.NewDecoder(bytes.NewReader(data))
-	for dec.More() {
+	var payload bytes.Buffer
+	enc := json.NewEncoder(&payload)
+	migrated, skipped := 0, 0
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	scanner.Buffer(make([]byte, 64*1024), 32<<20)
+	for scanner.Scan() {
+		if len(bytes.TrimSpace(scanner.Bytes())) == 0 {
+			continue
+		}
 		var legacy struct {
 			Text      string    `json:"text"`
 			Time      time.Time `json:"time"`
 			Embedding []float64 `json:"embedding"`
 		}
-		if err := dec.Decode(&legacy); err != nil {
-			logMsg("MEMORY", fmt.Sprintf("legacy migration stopped at malformed record: %v", err))
-			break
+		// One unreadable line costs that line only; it stays in the backup.
+		if err := json.Unmarshal(scanner.Bytes(), &legacy); err != nil {
+			skipped++
+			continue
 		}
 		if legacy.Text == "" {
 			continue
@@ -305,11 +320,20 @@ func (ms *MemoryStore) migrateLegacyIfNeeded() {
 			rec.Embedding = legacy.Embedding
 		}
 		if err := enc.Encode(&rec); err != nil {
+			skipped++
 			continue
 		}
 		migrated++
 	}
-	logMsg("MEMORY", fmt.Sprintf("migration: %d legacy entries → new format", migrated))
+	if err := scanner.Err(); err != nil {
+		logMsg("MEMORY", fmt.Sprintf("legacy migration could not read the file: %v — leaving file as-is", err))
+		return
+	}
+	if err := atomicWriteFile(ms.path, payload.Bytes(), 0600); err != nil {
+		logMsg("MEMORY", fmt.Sprintf("legacy migration could not write the new journal: %v — leaving file as-is", err))
+		return
+	}
+	logMsg("MEMORY", fmt.Sprintf("migration: %d legacy entries → new format, %d unreadable lines left in the backup", migrated, skipped))
 }
 
 // load reads memory.jsonl into ms.records in insertion order and
@@ -411,23 +435,6 @@ func (ms *MemoryStore) removeActiveLocked(id string) {
 	}
 }
 
-// deadIDs returns the sets of ids that are tombstoned (explicitly
-// dropped or replaced via supersede) and superseded (pointed at by a
-// newer record's Supersedes field). Caller must hold the lock.
-func (ms *MemoryStore) deadIDs() (tombstoned, superseded map[string]bool) {
-	tombstoned = map[string]bool{}
-	superseded = map[string]bool{}
-	for _, r := range ms.records {
-		if r.Tombstone && r.IDTarget != "" {
-			tombstoned[r.IDTarget] = true
-		}
-		if r.Supersedes != "" {
-			superseded[r.Supersedes] = true
-		}
-	}
-	return
-}
-
 // Active returns the current active memories — everything not
 // tombstoned and not superseded by a newer record. Returned slice is
 // a copy; callers can mutate / sort freely.
@@ -469,9 +476,8 @@ func (ms *MemoryStore) Count() int {
 	return len(ms.active)
 }
 
-// Generation identifies the current in-process memory view. Threads use it
-// to keep one retrieval snapshot across internal continuations while still
-// noticing memories written by another thread.
+// Generation identifies the current in-process memory view across all
+// threads. It moves whenever what any thread can recall changes.
 func (ms *MemoryStore) Generation() uint64 {
 	if ms == nil {
 		return 0
@@ -479,6 +485,59 @@ func (ms *MemoryStore) Generation() uint64 {
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
 	return ms.generation
+}
+
+// GenerationFor identifies what one thread can recall. Threads use it to keep
+// one retrieval snapshot across internal continuations while still noticing a
+// memory written by another thread. A record only one other thread can see
+// does not move it.
+func (ms *MemoryStore) GenerationFor(thread string) uint64 {
+	if ms == nil {
+		return 0
+	}
+	ms.mu.RLock()
+	defer ms.mu.RUnlock()
+	return ms.sharedGeneration + ms.scopeGeneration[thread]
+}
+
+// touchLocked records that what a scope can recall changed. An empty scope is
+// every thread.
+func (ms *MemoryStore) touchLocked(scope string) {
+	ms.generation++
+	if scope == "" {
+		ms.sharedGeneration++
+		return
+	}
+	if ms.scopeGeneration == nil {
+		ms.scopeGeneration = map[string]uint64{}
+	}
+	ms.scopeGeneration[scope]++
+}
+
+// touchForRecordLocked moves the generation of every thread whose recall the
+// record changes. It runs before the record is applied, so a tombstone can
+// still see what it removes.
+func (ms *MemoryStore) touchForRecordLocked(rec MemoryRecord) {
+	switch {
+	case rec.ForgottenThread != "":
+		// Removes records from that source whatever their scope.
+		ms.touchLocked("")
+	case rec.Tombstone:
+		if target, ok := ms.active[rec.IDTarget]; ok {
+			ms.touchLocked(target.Scope)
+		}
+	default:
+		if old, ok := ms.active[rec.Supersedes]; ok && old.Scope != rec.Scope {
+			ms.touchLocked(old.Scope)
+		}
+		// A new excerpt only repeats what its own thread just said, and that
+		// thread still has those words in front of it. It is read at the
+		// thread's next wake like any other record.
+		if rec.Origin == MemoryOriginExcerpt && rec.Supersedes == "" {
+			return
+		}
+		ms.touchLocked(rec.Scope)
+	}
 }
 
 // All returns every record in insertion order, including tombstones
@@ -540,47 +599,65 @@ func (ms *MemoryStore) appendRecordsLocked(records ...MemoryRecord) error {
 		return err
 	}
 	ms.ensureActiveLocked()
+	if ms.byID == nil {
+		ms.byID = map[string]int{}
+	}
 	for _, rec := range records {
-		ms.records = append(ms.records, rec)
-		if rec.ID != "" {
-			ms.byID[rec.ID] = len(ms.records) - 1
+		// The same record written again only carries a repaired embedding.
+		if current, ok := ms.active[rec.ID]; !ok || rec.Tombstone || current.Content != rec.Content {
+			ms.touchForRecordLocked(rec)
 		}
+		ms.holdRecordLocked(rec)
 		ms.applyActiveRecordLocked(rec)
 	}
-	ms.generation++
+	ms.compactIfDueLocked()
 	return nil
+}
+
+// holdRecordLocked adds one journal record to the in-memory copy of the file.
+func (ms *MemoryStore) holdRecordLocked(rec MemoryRecord) {
+	ms.records = append(ms.records, rec)
+	if rec.ID != "" {
+		ms.byID[rec.ID] = len(ms.records) - 1
+	}
+	if rec.Root != "" && ms.roots != nil {
+		ms.roots[rec.Root] = true
+	}
+	if rec.ForgottenThread != "" && ms.forgotten != nil {
+		ms.forgotten[rec.ForgottenThread] = true
+	}
+}
+
+// errMemoryNotActive is returned when a write names a record that another
+// writer has replaced or removed in the meantime.
+var errMemoryNotActive = errors.New("memory is no longer active")
+
+func memoryWeight(weight float64) float64 {
+	if weight <= 0 {
+		return 0.7
+	}
+	if weight > 1 {
+		return 1
+	}
+	return weight
 }
 
 // Remember writes a fresh memory and returns its id. weight defaults to
 // 0.7 if zero. tags may be nil. Embedding is computed when a backend is
 // configured; on failure the record is still written without an
-// embedding (lexical recall continues to work).
+// embedding (lexical recall continues to work) and repaired later by
+// backfillEmbeddings.
 func (ms *MemoryStore) Remember(content string, tags []string, weight float64, metadata ...MemoryMetadata) (string, error) {
+	return ms.RememberContext(context.Background(), content, tags, weight, metadata...)
+}
+
+// RememberContext is Remember bounded by the caller's context.
+func (ms *MemoryStore) RememberContext(ctx context.Context, content string, tags []string, weight float64, metadata ...MemoryMetadata) (string, error) {
 	if strings.TrimSpace(content) == "" {
 		return "", errors.New("memory_remember: content required")
 	}
-	if weight <= 0 {
-		weight = 0.7
-	}
-	if weight > 1 {
-		weight = 1
-	}
-	rec := MemoryRecord{
-		ID:      newULID(),
-		TS:      time.Now().UTC(),
-		Content: content,
-		Tags:    tags,
-		Weight:  weight,
-	}
-	if len(metadata) > 0 {
-		rec.Scope, rec.Sources = metadata[0].Scope, append([]MemorySource(nil), metadata[0].Sources...)
-		rec.Origin = metadata[0].Origin
-	}
-	if ms.useEmbeddings() {
-		if emb, err := ms.embed(content); err == nil {
-			rec.Embedding = emb
-		}
-	}
+	rec := newMemoryRecord(newULID(), content, tags, weight, metadata)
+	rec.Embedding = ms.recordEmbedding(ctx, content)
 	if err := ms.append(rec); err != nil {
 		return "", err
 	}
@@ -588,89 +665,126 @@ func (ms *MemoryStore) Remember(content string, tags []string, weight float64, m
 	return rec.ID, nil
 }
 
+func newMemoryRecord(id, content string, tags []string, weight float64, metadata []MemoryMetadata) MemoryRecord {
+	rec := MemoryRecord{ID: id, TS: time.Now().UTC(), Content: content, Tags: tags, Weight: memoryWeight(weight)}
+	if len(metadata) > 0 {
+		rec.Scope, rec.Sources = metadata[0].Scope, append([]MemorySource(nil), metadata[0].Sources...)
+		rec.Origin = metadata[0].Origin
+	}
+	return rec
+}
+
 // RememberWithID is Remember with a caller-supplied id instead of a
 // freshly-minted ULID. Required for deterministic platform-managed
-// records, where re-pushing the same source upserts via Supersede rather
-// than creating a duplicate row.
+// records, where re-pushing the same source upserts rather than creating
+// a duplicate row.
 //
-// Errors if id is empty (use Remember) or if the id already exists
-// (caller should call HasID first and route to Supersede). Refusing
-// silent overwrite keeps the journal append-only semantics intact.
+// Errors if id is empty (use Remember) or if the id is already known
+// (callers that want replace-or-insert use Upsert). Refusing silent
+// overwrite keeps one record per id.
 func (ms *MemoryStore) RememberWithID(id, content string, tags []string, weight float64, metadata ...MemoryMetadata) (string, error) {
+	return ms.RememberWithIDContext(context.Background(), id, content, tags, weight, metadata...)
+}
+
+// RememberWithIDContext is RememberWithID bounded by the caller's context.
+func (ms *MemoryStore) RememberWithIDContext(ctx context.Context, id, content string, tags []string, weight float64, metadata ...MemoryMetadata) (string, error) {
 	if strings.TrimSpace(id) == "" {
 		return "", errors.New("memory_remember: id required (use Remember for autogen)")
 	}
 	if strings.TrimSpace(content) == "" {
 		return "", errors.New("memory_remember: content required")
 	}
-	ms.mu.RLock()
-	_, exists := ms.byID[id]
-	ms.mu.RUnlock()
-	if exists {
-		return "", fmt.Errorf("memory_remember: id %q already exists (use Supersede to replace)", id)
+	exists := fmt.Errorf("memory_remember: id %q already exists (use Supersede to replace)", id)
+	if ms.HasID(id) {
+		return "", exists
 	}
-	if weight <= 0 {
-		weight = 0.7
+	rec := newMemoryRecord(id, content, tags, weight, metadata)
+	rec.Embedding = ms.recordEmbedding(ctx, content)
+	// The embedding call ran without the lock, so another writer may have
+	// used this id since the first check.
+	ms.mu.Lock()
+	if ms.knownLocked(id) {
+		ms.mu.Unlock()
+		return "", exists
 	}
-	if weight > 1 {
-		weight = 1
-	}
-	rec := MemoryRecord{
-		ID:      id,
-		TS:      time.Now().UTC(),
-		Content: content,
-		Tags:    tags,
-		Weight:  weight,
-	}
-	if len(metadata) > 0 {
-		rec.Scope, rec.Sources = metadata[0].Scope, append([]MemorySource(nil), metadata[0].Sources...)
-		rec.Origin = metadata[0].Origin
-	}
-	if ms.useEmbeddings() {
-		if emb, err := ms.embed(content); err == nil {
-			rec.Embedding = emb
-		}
-	}
-	if err := ms.append(rec); err != nil {
+	err := ms.appendRecordsLocked(rec)
+	ms.mu.Unlock()
+	if err != nil {
 		return "", err
 	}
 	logMsg("MEMORY", fmt.Sprintf("remember-with-id: id=%s w=%.2f tags=%v len=%d", rec.ID, rec.Weight, rec.Tags, len(content)))
 	return rec.ID, nil
 }
 
-// HasID reports whether a record with this id exists in the journal
-// (active, tombstoned, or superseded — anything that was ever written).
-// Used by callers that want to decide between RememberWithID (insert)
-// and Supersede (update) without racing on the not-found error.
+// knownLocked reports whether an id names a record the journal holds or the
+// first record of a chain an active record ended.
+func (ms *MemoryStore) knownLocked(id string) bool {
+	if _, ok := ms.byID[id]; ok {
+		return true
+	}
+	if ms.roots != nil {
+		return ms.roots[id]
+	}
+	for _, rec := range ms.records {
+		if rec.Root == id {
+			return true
+		}
+	}
+	return false
+}
+
+// HasID reports whether an id is known: a record the journal still holds
+// (active, tombstoned, or superseded) or the first id of a chain of
+// replacements whose latest record is still held. Compaction forgets the
+// ids of records that were removed without a replacement.
 func (ms *MemoryStore) HasID(id string) bool {
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
-	_, ok := ms.byID[id]
-	return ok
+	return ms.knownLocked(id)
+}
+
+// ActiveByID returns the active record with exactly this id.
+func (ms *MemoryStore) ActiveByID(id string) (MemoryRecord, bool) {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	ms.ensureActiveLocked()
+	rec, ok := ms.active[id]
+	rec.Sources = append([]MemorySource(nil), rec.Sources...)
+	return rec, ok
 }
 
 // UpsertTargetID returns the active record that should be superseded
 // when a caller upserts a deterministic id. The first push writes the
 // deterministic id itself. Later pushes create replacement records with
 // generated ids, so a repeated push of the original id must supersede the
-// latest active replacement, not the already-dead original.
+// latest active replacement, not the already-dead original. With no active
+// record left in the chain it returns the id itself.
 func (ms *MemoryStore) UpsertTargetID(id string) (string, bool) {
-	ms.mu.RLock()
-	defer ms.mu.RUnlock()
-	if _, ok := ms.byID[id]; !ok {
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if !ms.knownLocked(id) {
 		return "", false
 	}
+	if target, ok := ms.activeTargetLocked(id); ok {
+		return target, true
+	}
+	return id, true
+}
+
+// activeTargetLocked finds the active record an id stands for: the record
+// itself, or the latest replacement in its chain.
+func (ms *MemoryStore) activeTargetLocked(id string) (string, bool) {
 	ms.ensureActiveLocked()
+	if _, ok := ms.active[id]; ok {
+		return id, true
+	}
 	for _, activeID := range ms.activeOrder {
 		r, ok := ms.active[activeID]
-		if !ok {
-			continue
-		}
-		if r.ID == id || ms.supersedesLocked(r.ID, id) {
+		if ok && (r.Root == id || ms.supersedesLocked(r.ID, id)) {
 			return r.ID, true
 		}
 	}
-	return id, true
+	return "", false
 }
 
 func (ms *MemoryStore) supersedesLocked(candidateID, targetID string) bool {
@@ -682,7 +796,7 @@ func (ms *MemoryStore) supersedesLocked(candidateID, targetID string) bool {
 			return false
 		}
 		parent := ms.records[idx].Supersedes
-		if parent == targetID {
+		if parent == targetID || ms.records[idx].Root == targetID {
 			return true
 		}
 		candidateID = parent
@@ -690,11 +804,64 @@ func (ms *MemoryStore) supersedesLocked(candidateID, targetID string) bool {
 	return false
 }
 
+// replacementRecord builds the record that takes the place of old. It keeps
+// old's scope, sources and origin unless metadata says otherwise.
+func replacementRecord(old MemoryRecord, content string, tags []string, weight float64, metadata []MemoryMetadata) MemoryRecord {
+	rec := MemoryRecord{
+		ID:         newULID(),
+		TS:         time.Now().UTC(),
+		Content:    content,
+		Tags:       tags,
+		Weight:     memoryWeight(weight),
+		Supersedes: old.ID,
+		Scope:      old.Scope,
+		Sources:    append([]MemorySource(nil), old.Sources...),
+		Origin:     old.Origin,
+	}
+	if len(metadata) > 0 {
+		if metadata[0].Origin != "" {
+			rec.Origin = metadata[0].Origin
+		}
+		rec.Scope = metadata[0].Scope
+		rec.Sources = mergeMemorySources(rec.Sources, metadata[0].Sources)
+	}
+	// API-created scoped memories may have no transcript provenance. Publishing
+	// one must still retain its original scope as lineage for source forgetting.
+	if old.Scope != "" && !memoryFromSource(rec, old.Scope) {
+		rec.Sources = append(rec.Sources, MemorySource{ThreadID: old.Scope, EntryID: "memory:" + old.ID, Role: "memory"})
+	}
+	return rec
+}
+
+// replaceLocked writes rec in place of the active record old, with the
+// tombstone that says why. Both lines are appended in one write.
+func (ms *MemoryStore) replaceLocked(old, rec MemoryRecord, reason string) error {
+	rec.Root = ms.rootLocked(rec)
+	tomb := MemoryRecord{
+		ID:        newULID(),
+		TS:        time.Now().UTC(),
+		Tombstone: true,
+		IDTarget:  old.ID,
+		Reason:    "superseded by " + rec.ID + ": " + reason,
+	}
+	return ms.appendRecordsLocked(rec, tomb)
+}
+
 // Supersede writes a NEW memory and a tombstone for oldID, linking
 // them via the new record's Supersedes field. Both records are
 // appended atomically (one after the other, no other writer in
 // between because we hold the lock for both). Returns the new id.
+//
+// oldID must name an active record when the write happens. If another
+// writer replaced or removed it first, the call fails with
+// errMemoryNotActive and writes nothing, so one record never ends up with
+// two active replacements.
 func (ms *MemoryStore) Supersede(oldID, content string, tags []string, weight float64, reason string, metadata ...MemoryMetadata) (string, error) {
+	return ms.SupersedeContext(context.Background(), oldID, content, tags, weight, reason, metadata...)
+}
+
+// SupersedeContext is Supersede bounded by the caller's context.
+func (ms *MemoryStore) SupersedeContext(ctx context.Context, oldID, content string, tags []string, weight float64, reason string, metadata ...MemoryMetadata) (string, error) {
 	if oldID == "" {
 		return "", errors.New("memory_supersede: old_id required")
 	}
@@ -704,64 +871,90 @@ func (ms *MemoryStore) Supersede(oldID, content string, tags []string, weight fl
 	if reason == "" {
 		return "", errors.New("memory_supersede: reason required")
 	}
-
-	ms.mu.RLock()
-	if _, ok := ms.byID[oldID]; !ok {
-		ms.mu.RUnlock()
-		return "", fmt.Errorf("memory_supersede: id %q not found", oldID)
+	old, ok := ms.ActiveByID(oldID)
+	if !ok {
+		return "", ms.inactiveError("memory_supersede", oldID)
 	}
-	old := ms.records[ms.byID[oldID]]
-	ms.mu.RUnlock()
-
-	if weight <= 0 {
-		weight = 0.7
+	newRec := replacementRecord(old, content, tags, weight, metadata)
+	newRec.Embedding = ms.recordEmbedding(ctx, content)
+	// The embedding call ran without the lock: check again that nobody
+	// replaced or removed the old record in the meantime.
+	ms.mu.Lock()
+	ms.ensureActiveLocked()
+	if _, still := ms.active[oldID]; !still {
+		ms.mu.Unlock()
+		return "", ms.inactiveError("memory_supersede", oldID)
 	}
-	if weight > 1 {
-		weight = 1
-	}
-	newRec := MemoryRecord{
-		ID:         newULID(),
-		TS:         time.Now().UTC(),
-		Content:    content,
-		Tags:       tags,
-		Weight:     weight,
-		Supersedes: oldID,
-		Scope:      old.Scope,
-		Sources:    append([]MemorySource(nil), old.Sources...),
-		Origin:     old.Origin,
-	}
-	if len(metadata) > 0 {
-		if metadata[0].Origin != "" {
-			newRec.Origin = metadata[0].Origin
-		}
-		newRec.Scope = metadata[0].Scope
-		newRec.Sources = mergeMemorySources(newRec.Sources, metadata[0].Sources)
-	}
-	// API-created scoped memories may have no transcript provenance. Publishing
-	// one must still retain its original scope as lineage for source forgetting.
-	if old.Scope != "" && !memoryFromSource(newRec, old.Scope) {
-		newRec.Sources = append(newRec.Sources, MemorySource{ThreadID: old.Scope, EntryID: "memory:" + old.ID, Role: "memory"})
-	}
-	if ms.useEmbeddings() {
-		if emb, err := ms.embed(content); err == nil {
-			newRec.Embedding = emb
-		}
-	}
-	tomb := MemoryRecord{
-		ID:        newULID(),
-		TS:        time.Now().UTC(),
-		Tombstone: true,
-		IDTarget:  oldID,
-		Reason:    "superseded by " + newRec.ID + ": " + reason,
-	}
-	if err := ms.appendRecords(newRec, tomb); err != nil {
+	err := ms.replaceLocked(old, newRec, reason)
+	ms.mu.Unlock()
+	if err != nil {
 		return "", err
 	}
 	logMsg("MEMORY", fmt.Sprintf("supersede: %s → %s (%s)", oldID, newRec.ID, reason))
 	return newRec.ID, nil
 }
 
-// Drop tombstones a memory by id. reason is required.
+func (ms *MemoryStore) inactiveError(op, id string) error {
+	if !ms.HasID(id) {
+		return fmt.Errorf("%s: id %q not found", op, id)
+	}
+	return fmt.Errorf("%s: id %q: %w", op, id, errMemoryNotActive)
+}
+
+// Upsert writes content under a caller-chosen id: it replaces the active
+// record that id stands for, or inserts a new record when there is none. The
+// decision and the write happen under one lock, so two pushes of the same id
+// cannot both insert or both replace the same record.
+//
+// It returns the id written and, when a record was replaced, that record's
+// id. replace is the metadata for a replacement (none keeps the old record's
+// scope and origin); insert is the metadata for a new record.
+func (ms *MemoryStore) Upsert(ctx context.Context, id, content string, tags []string, weight float64, reason string, replace []MemoryMetadata, insert MemoryMetadata) (newID, replaced string, err error) {
+	if strings.TrimSpace(id) == "" {
+		return "", "", errors.New("memory_upsert: id required")
+	}
+	if strings.TrimSpace(content) == "" {
+		return "", "", errors.New("memory_upsert: content required")
+	}
+	if reason == "" {
+		return "", "", errors.New("memory_upsert: reason required")
+	}
+	embedding := ms.recordEmbedding(ctx, content)
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if target, ok := ms.activeTargetLocked(id); ok {
+		old := ms.active[target]
+		rec := replacementRecord(old, content, tags, weight, replace)
+		rec.Embedding = embedding
+		if err := ms.replaceLocked(old, rec, reason); err != nil {
+			return "", "", err
+		}
+		logMsg("MEMORY", fmt.Sprintf("upsert: %s → %s (%s)", target, rec.ID, reason))
+		return rec.ID, target, nil
+	}
+	rec := newMemoryRecord(id, content, tags, weight, []MemoryMetadata{insert})
+	if ms.knownLocked(id) {
+		// The id was used before and nothing of its chain is active: the
+		// record is wanted again. It gets a new id and stays linked to the
+		// old one, so the next push of the same id finds it.
+		rec.ID = newULID()
+		rec.Supersedes = id
+		rec.Root = ms.rootLocked(rec)
+		if index, held := ms.byID[id]; held && !ms.records[index].Tombstone && len(replace) == 0 {
+			rec.Scope, rec.Origin = ms.records[index].Scope, ms.records[index].Origin
+			rec.Sources = append([]MemorySource(nil), ms.records[index].Sources...)
+		}
+	}
+	rec.Embedding = embedding
+	if err := ms.appendRecordsLocked(rec); err != nil {
+		return "", "", err
+	}
+	logMsg("MEMORY", fmt.Sprintf("upsert: inserted %s w=%.2f tags=%v len=%d", rec.ID, rec.Weight, rec.Tags, len(content)))
+	return rec.ID, "", nil
+}
+
+// Drop tombstones a memory by id. reason is required. Dropping a known
+// record that is no longer active writes nothing.
 func (ms *MemoryStore) Drop(id, reason string) error {
 	if id == "" {
 		return errors.New("memory_drop: id required")
@@ -769,12 +962,15 @@ func (ms *MemoryStore) Drop(id, reason string) error {
 	if reason == "" {
 		return errors.New("memory_drop: reason required")
 	}
-	ms.mu.RLock()
-	if _, ok := ms.byID[id]; !ok {
-		ms.mu.RUnlock()
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	ms.ensureActiveLocked()
+	if _, active := ms.active[id]; !active {
+		if ms.knownLocked(id) {
+			return nil
+		}
 		return fmt.Errorf("memory_drop: id %q not found", id)
 	}
-	ms.mu.RUnlock()
 	tomb := MemoryRecord{
 		ID:        newULID(),
 		TS:        time.Now().UTC(),
@@ -782,7 +978,7 @@ func (ms *MemoryStore) Drop(id, reason string) error {
 		IDTarget:  id,
 		Reason:    reason,
 	}
-	if err := ms.append(tomb); err != nil {
+	if err := ms.appendRecordsLocked(tomb); err != nil {
 		return err
 	}
 	logMsg("MEMORY", fmt.Sprintf("drop: %s (%s)", id, reason))
@@ -858,9 +1054,7 @@ func (ms *MemoryStore) RecallMatchesForContexts(queries []string, n int) []Memor
 
 type scoreOpts struct {
 	thread       *string
-	unsorted     bool
 	useEmbedding bool
-	applyDecay   bool
 }
 
 type scoredRec struct {
@@ -871,7 +1065,8 @@ type scoredRec struct {
 
 // scoreActive ranks all currently-active memories by relevance to a
 // query. Returns sorted descending. Caller-defined options control
-// whether embeddings are used and whether decay is applied.
+// whether embeddings are used. Age decay always applies, as it does in
+// automatic recall, so both read paths rank a record the same way.
 //
 // Scoring formula:
 //
@@ -953,11 +1148,8 @@ func (ms *MemoryStore) scoreActive(query string, opts scoreOpts) []scoredRec {
 			w = 0.05
 		}
 
-		var decay float64 = 1.0
-		if opts.applyDecay {
-			ageDays := now.Sub(r.TS).Hours() / 24.0
-			decay = math.Pow(0.5, ageDays/memoryHalfLifeDays)
-		}
+		ageDays := now.Sub(r.TS).Hours() / 24.0
+		decay := math.Pow(0.5, ageDays/memoryHalfLifeDays)
 
 		out = append(out, scoredRec{
 			rec:    r,
@@ -966,9 +1158,6 @@ func (ms *MemoryStore) scoreActive(query string, opts scoreOpts) []scoredRec {
 		})
 	}
 
-	if opts.unsorted {
-		return out
-	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].score == out[j].score {
 			return out[i].rec.ID < out[j].rec.ID
@@ -1082,9 +1271,6 @@ func boundedMemoryContent(content string, maxBytes int) string {
 	return validToolResultPrefix(content, head) + marker + validToolResultSuffix(content, tail)
 }
 
-// embed calls the active embedding backend. Public so the tool-RAG
-// indexer in api.go / thinker.go can reuse the same path. Returns
-// errMemoryDisabled when no backend is configured.
 type embeddingRequest struct {
 	Model string `json:"model"`
 	Input string `json:"input"`
@@ -1105,7 +1291,25 @@ type ollamaEmbeddingResponse struct {
 	Embedding []float64 `json:"embedding"`
 }
 
-func (ms *MemoryStore) embed(text string) ([]float64, error) {
+// One client for every embedding call, so connections are reused. The
+// timeout bounds a call whose caller set no deadline of its own.
+var memoryEmbeddingClient = &http.Client{Timeout: 10 * time.Second}
+
+// embeddingRefusal is the backend answering that it will not embed this
+// input (too long, malformed). The backend itself is working.
+type embeddingRefusal struct {
+	status  int
+	backend string
+	body    string
+}
+
+func (e *embeddingRefusal) Error() string {
+	return fmt.Sprintf("embedding API error %d (backend=%s): %s", e.status, e.backend, e.body)
+}
+
+// embed makes one call to the embedding backend. Memory code calls
+// embedGuarded instead, which adds the shared failure pause.
+func (ms *MemoryStore) embed(ctx context.Context, text string) ([]float64, error) {
 	if ms.backend == nil {
 		return nil, errMemoryDisabled
 	}
@@ -1117,7 +1321,7 @@ func (ms *MemoryStore) embed(text string) ([]float64, error) {
 		reqBody, _ = json.Marshal(embeddingRequest{Model: b.Model, Input: text})
 	}
 
-	req, err := http.NewRequest("POST", b.URL, bytes.NewReader(reqBody))
+	req, err := http.NewRequestWithContext(ctx, "POST", b.URL, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, err
 	}
@@ -1126,14 +1330,17 @@ func (ms *MemoryStore) embed(text string) ([]float64, error) {
 		req.Header.Set("Authorization", b.Header+" "+b.APIKey)
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Do(req)
+	resp, err := memoryEmbeddingClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		switch resp.StatusCode {
+		case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+			return nil, &embeddingRefusal{status: resp.StatusCode, backend: b.Source, body: string(body)}
+		}
 		return nil, fmt.Errorf("embedding API error %d (backend=%s): %s", resp.StatusCode, b.Source, string(body))
 	}
 	if b.Source == "ollama" {
@@ -1150,7 +1357,7 @@ func (ms *MemoryStore) embed(text string) ([]float64, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
 		return nil, err
 	}
-	if len(result.Data) == 0 {
+	if len(result.Data) == 0 || len(result.Data[0].Embedding) == 0 {
 		return nil, errors.New("no embedding returned")
 	}
 	return result.Data[0].Embedding, nil
@@ -1370,8 +1577,11 @@ func (ms *MemoryStore) Reset() error {
 	ms.embeddingMu.Lock()
 	ms.embeddingCache = nil
 	ms.embeddingRetryAt = time.Time{}
+	ms.unembeddable = nil
 	ms.embeddingMu.Unlock()
-	ms.generation++
+	ms.indexJournalLocked()
+	ms.compactHold = 0
+	ms.touchLocked("")
 	return nil
 }
 

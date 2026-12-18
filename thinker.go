@@ -834,6 +834,7 @@ type Thinker struct {
 	requestContext       ephemeralTurnContextState
 	memoryRecall         memoryRecallCycleState
 	memoryExcerptsOnce   sync.Once // the excerpts writer's loop, started the first time the switch is on
+	memoryBackfillOnce   sync.Once // the loop that adds missing embeddings to records
 	threads              *ThreadManager
 	config               *Config
 	registry             *ToolRegistry
@@ -1631,6 +1632,7 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 	if memorySettings.Excerpts {
 		t.startMemoryExcerpts()
 	}
+	t.startMemoryBackfill()
 
 	t.publishRuntimeStatus()
 	t.publishContextStatus()
@@ -2886,7 +2888,7 @@ func (t *Thinker) Run() {
 		// continuations reuse the exact selected memory block.
 		memoryGeneration := uint64(0)
 		if t.memory != nil {
-			memoryGeneration = t.memory.Generation()
+			memoryGeneration = t.memory.GenerationFor(t.threadID)
 		}
 		t.invalidateRequestContextForMemoryGeneration(memoryGeneration)
 		recallRefreshReason := t.memoryRecall.refreshReason(

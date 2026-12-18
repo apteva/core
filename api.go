@@ -1522,6 +1522,7 @@ func (a *APIServer) configNow(w http.ResponseWriter, r *http.Request) {
 			if cfg.MemorySettings().Excerpts {
 				a.thinker.startMemoryExcerpts()
 			}
+			a.thinker.startMemoryBackfill()
 			toolsChanged = true
 		}
 		if body.Directive != "" || providerChanged || body.MCPServers != nil || body.Memory != nil {
@@ -1727,7 +1728,7 @@ func (a *APIServer) memoryUpsert(w http.ResponseWriter, r *http.Request) {
 		inserted = []MemoryMetadata{{Origin: MemoryOriginAPI}}
 	}
 	if id == "" {
-		newID, err := a.thinker.memory.Remember(body.Content, body.Tags, body.Weight, inserted...)
+		newID, err := a.thinker.memory.RememberContext(r.Context(), body.Content, body.Tags, body.Weight, inserted...)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -1735,22 +1736,19 @@ func (a *APIServer) memoryUpsert(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"id": newID, "action": "inserted"})
 		return
 	}
-	if targetID, ok := a.thinker.memory.UpsertTargetID(id); ok {
-		reason := body.Reason
-		if reason == "" {
-			reason = "upsert via POST /memory"
-		}
-		newID, err := a.thinker.memory.Supersede(targetID, body.Content, body.Tags, body.Weight, reason, metadata...)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		writeJSON(w, map[string]any{"id": newID, "supersedes": targetID, "source_id": id, "action": "upserted"})
-		return
+	reason := body.Reason
+	if reason == "" {
+		reason = "upsert via POST /memory"
 	}
-	newID, err := a.thinker.memory.RememberWithID(id, body.Content, body.Tags, body.Weight, inserted...)
+	// One call decides between replace and insert and writes, so two pushes
+	// of the same id cannot leave two active records.
+	newID, replaced, err := a.thinker.memory.Upsert(r.Context(), id, body.Content, body.Tags, body.Weight, reason, metadata, inserted[0])
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if replaced != "" {
+		writeJSON(w, map[string]any{"id": newID, "supersedes": replaced, "source_id": id, "action": "upserted"})
 		return
 	}
 	writeJSON(w, map[string]any{"id": newID, "action": "inserted"})
@@ -1812,7 +1810,10 @@ func (a *APIServer) memoryItem(w http.ResponseWriter, r *http.Request) {
 	// Translate the legacy index addressing into the new id-based API.
 	// The dashboard still passes indices; we resolve to the active
 	// record at that position. Out-of-range indices silent no-op for
-	// DELETE (matches old behaviour) and 404 for PUT.
+	// DELETE (matches old behaviour) and 404 for PUT. An index names a
+	// position in a list the caller read earlier, so a write in between
+	// can make it point at another record; /memory/by-id does not have
+	// that problem.
 	active := a.thinker.memory.Active()
 	if idx < 0 || idx >= len(active) {
 		if r.Method == http.MethodDelete {
@@ -1826,7 +1827,10 @@ func (a *APIServer) memoryItem(w http.ResponseWriter, r *http.Request) {
 
 	switch r.Method {
 	case http.MethodDelete:
-		_ = a.thinker.memory.Drop(target.ID, "deleted via dashboard")
+		if err := a.thinker.memory.Drop(target.ID, "deleted via dashboard"); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 		writeJSON(w, map[string]any{"ok": true, "count": a.thinker.memory.Count()})
 
 	case http.MethodPut:
@@ -1842,8 +1846,14 @@ func (a *APIServer) memoryItem(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "text required", http.StatusBadRequest)
 			return
 		}
-		if _, err := a.thinker.memory.Supersede(target.ID, text, target.Tags, target.Weight, "edited via dashboard"); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+		if _, err := a.thinker.memory.SupersedeContext(r.Context(), target.ID, text, target.Tags, target.Weight, "edited via dashboard"); err != nil {
+			// The record at this index was replaced or removed after the
+			// list was read: the caller's index is stale.
+			status := http.StatusBadRequest
+			if errors.Is(err, errMemoryNotActive) {
+				status = http.StatusConflict
+			}
+			http.Error(w, err.Error(), status)
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true})

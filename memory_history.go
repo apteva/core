@@ -64,6 +64,7 @@ type memoryHistory struct {
 	dir, path string
 	state     memoryHistoryState
 	loaded    bool
+	seenKept  int // size of state.Seen after its last prune
 	excerpts  memoryExcerpts
 }
 
@@ -96,6 +97,21 @@ func (h *memoryHistory) eligible(thread string) bool {
 // Never follow symlinks into another agent's state. Flat history filenames are
 // opaque thread IDs; no caller-controlled path is opened.
 func (h *memoryHistory) files() ([]string, error) {
+	all, err := h.allFiles()
+	if err != nil {
+		return nil, err
+	}
+	ids := all[:0]
+	for _, id := range all {
+		if h.eligible(id) {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
+}
+
+// allFiles lists every thread with a history file, eligible or not.
+func (h *memoryHistory) allFiles() ([]string, error) {
 	info, err := os.Lstat(h.dir)
 	if os.IsNotExist(err) {
 		return nil, nil
@@ -113,14 +129,49 @@ func (h *memoryHistory) files() ([]string, error) {
 	var ids []string
 	for _, e := range entries {
 		if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".jsonl") {
-			id := strings.TrimSuffix(e.Name(), ".jsonl")
-			if h.eligible(id) {
+			if id := strings.TrimSuffix(e.Name(), ".jsonl"); validMemoryThreadID(id) {
 				ids = append(ids, id)
 			}
 		}
 	}
 	sort.Strings(ids)
 	return ids, nil
+}
+
+// A checkpoint's seen set is pruned once it holds this many entries and has
+// doubled since it was last pruned.
+const memorySeenPruneMin = 1024
+
+// pruneSeen drops from a checkpoint's seen set the entries no history file
+// holds any more. A seen mark only stops a retained entry from being read
+// again, so a mark for an entry that compaction or a deleted thread removed
+// does nothing. Without this the set grows by one key per entry ever
+// processed. kept is the set's size after its last prune; the new size is
+// returned. If history cannot be read the set is left as it is.
+func (h *memoryHistory) pruneSeen(ctx context.Context, seen map[string]bool, kept int) int {
+	if len(seen) < memorySeenPruneMin || len(seen) < 2*kept {
+		return kept
+	}
+	threads, err := h.allFiles()
+	if err != nil {
+		return kept
+	}
+	retained := make(map[string]bool, len(seen))
+	for _, thread := range threads {
+		err := h.scan(ctx, thread, func(entry historyMemoryEntry) bool {
+			retained[entry.Source.EntryID] = true
+			return true
+		})
+		if err != nil {
+			return kept
+		}
+	}
+	for id := range seen {
+		if !retained[id] {
+			delete(seen, id)
+		}
+	}
+	return len(seen)
 }
 
 func historyEntry(thread string, entry SessionEntry, contentLimit ...int) (historyMemoryEntry, bool) {
@@ -276,9 +327,12 @@ func (h *memoryHistory) review(ctx context.Context, args map[string]string) Tool
 		state.LastThread = batch.ThreadID
 		state.LastCommit = id
 		state.Pending = nil
+		// state.Seen is a copy, so a failed save leaves the old set whole.
+		kept := h.pruneSeen(ctx, state.Seen, h.seenKept)
 		if err := h.saveLocked(state); err != nil {
 			return memoryToolError(err)
 		}
+		h.seenKept = kept
 		return ToolResponse{Text: "batch committed; review_history can now read the next batch"}
 	}
 	if action != "" && action != "read" {
@@ -461,7 +515,7 @@ func (h *memoryHistory) metadataLocked(args map[string]string) (MemoryMetadata, 
 	return m, nil
 }
 
-func (h *memoryHistory) remember(args map[string]string) ToolResponse {
+func (h *memoryHistory) remember(ctx context.Context, args map[string]string) ToolResponse {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	m, err := h.metadataLocked(args)
@@ -482,7 +536,7 @@ func (h *memoryHistory) remember(args map[string]string) ToolResponse {
 		return ToolResponse{Text: "already remembered: id=" + id}
 	}
 	m.Origin = MemoryOriginLearner
-	_, err = h.store.RememberWithID(id, content, splitCSV(args["tags"]), weight, m)
+	_, err = h.store.RememberWithIDContext(ctx, id, content, splitCSV(args["tags"]), weight, m)
 	if err != nil {
 		return memoryToolError(err)
 	}
@@ -525,7 +579,7 @@ func validateMemoryPolicy(policy *MemoryPolicy) error {
 	return nil
 }
 
-func (h *memoryHistory) mutate(args map[string]string, supersede bool) ToolResponse {
+func (h *memoryHistory) mutate(ctx context.Context, args map[string]string, supersede bool) ToolResponse {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	m, err := h.metadataLocked(args)
@@ -587,7 +641,7 @@ func (h *memoryHistory) mutate(args map[string]string, supersede bool) ToolRespo
 		_, _ = fmt.Sscanf(v, "%f", &weight)
 	}
 	m.Origin = MemoryOriginLearner
-	newID, err := h.store.Supersede(id, args["content"], splitCSV(args["tags"]), weight, args["reason"], m)
+	newID, err := h.store.SupersedeContext(ctx, id, args["content"], splitCSV(args["tags"]), weight, args["reason"], m)
 	if err != nil {
 		return memoryToolError(err)
 	}

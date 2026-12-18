@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -318,7 +319,7 @@ func TestRecordOriginIsKeptAndInferredForOldRecords(t *testing.T) {
 	store, history, _ := newLevelTestStore(t, cfg)
 	writeMemoryHistory(t, history, "main", SessionEntry{Sequence: 1, Role: "user", Content: "I prefer short answers."})
 	batch := readMemoryBatch(t, history, "50")
-	if resp := history.remember(map[string]string{"content": "The user prefers short answers.", "source_ids": batch.Entries[0].Source.EntryID}); resp.IsError {
+	if resp := history.remember(context.Background(), map[string]string{"content": "The user prefers short answers.", "source_ids": batch.Entries[0].Source.EntryID}); resp.IsError {
 		t.Fatal(resp.Text)
 	}
 	learned := store.Active()[0]
@@ -697,6 +698,11 @@ func TestExcerptsRespectSwitchExclusionsAndEmbeddingFailures(t *testing.T) {
 		t.Fatalf("failing backend: n=%d err=%v", n, err)
 	}
 	store.backend = backend
+	// The failure paused every embedding call; the next pass does not try.
+	if n, err := history.excerptPass(context.Background()); n != 0 || !errors.Is(err, errEmbeddingPaused) {
+		t.Fatalf("during the pause: n=%d err=%v", n, err)
+	}
+	endEmbeddingPause(store)
 	n, err := history.excerptPass(context.Background())
 	if n != 1 || err != nil {
 		t.Fatalf("after the backend came back: n=%d err=%v", n, err)

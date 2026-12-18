@@ -1,7 +1,8 @@
 # Agent memory
 
-Core keeps one append-only memory journal per agent and cached, indexed
-automatic recall. Which writers add to it is set by the memory level below.
+Core keeps one memory journal per agent and cached, indexed automatic recall.
+Writers only append to the journal; Core compacts it (see "The journal file").
+Which writers add to it is set by the memory level below.
 The background learner (`unconscious`) consolidates eligible retained thread
 histories.
 
@@ -42,16 +43,19 @@ Each level includes the ones above it. Single switches can override a level:
   backend is configured.
 - A config with no `memory` block behaves as before levels existed: automatic
   recall on, the learner on when `unconscious` is true, no agent memory tools.
-- `unconscious: true` still turns the learner on, unless `write.learner` says
-  otherwise. A `memory` block without a `level` changes only what it names.
+- `unconscious: true` still turns the learner on, unless the level is `off` or
+  `write.learner` says otherwise. At `off` only an explicit
+  `write.learner: true` starts the learner. A `memory` block without a `level`
+  changes only what it names, and `/status` reports its level as `legacy`.
 - `memory_policy.exclude_threads` and forgotten sources apply to every writer.
 - The block is accepted by `PUT /config` and takes effect at once, except the
   learner thread, which starts and stops with the process.
 
 `GET /status` reports the level, each switch, what retrieval runs on
 (`embeddings via <backend>` or `lexical only`), the number of active records
-per writer, whether the learner is running, and a notice when a switch cannot
-take effect. Every record carries `origin`: `api`, `agent`, `flush`, `excerpt`
+per writer, how many active records have no usable embedding
+(`without_embedding`), whether the learner is running, and a notice when a
+switch cannot take effect. Every record carries `origin`: `api`, `agent`, `flush`, `excerpt`
 or `learner`. Records written before the field existed are read as `learner`
 when the learner wrote them and `api` otherwise.
 
@@ -76,7 +80,7 @@ pressure, or recovery from a rejected request), Core makes one call on the
 small model over that older context and asks for the facts that should still be
 known in later conversations. Each returned fact becomes a record with origin
 `flush`. A fact the thread can already see word for word is not stored again,
-and one flush stores at most 20 records. A failed or unreadable answer stores
+and one flush stores at most 10 records, the number the prompt asks for. A failed or unreadable answer stores
 nothing and never fails the compaction.
 
 Compaction is rare: a conversation that never fills its context is never
@@ -92,7 +96,7 @@ scope, the history entries as sources, and the time it was said. No model
 decides what is kept. It works on differences at both ends:
 
 - Only history not processed before is read (`memory-excerpts.json`, and the
-  sources of excerpts already in the journal).
+  sources of excerpts the journal holds).
 - A passage the store already holds word for word is not stored again.
 - Recall leaves out an excerpt of the calling thread whose lines are all still
   present, word for word, in that thread's live messages.
@@ -265,9 +269,40 @@ consolidation, history search, and memory writes from that source. Repeated
 calls are safe. A memory reset preserves these deny markers and existing
 review checkpoints. Resetting facts alone is not a ban on future learning.
 
-This is not secure erasure: source transcripts, historical journal content,
-checkpoints, backups, and responses already sent to models are not purged.
+This is not secure erasure: source transcripts, checkpoints, backups, and
+responses already sent to models are not purged, and the journal keeps the
+removed records until its next compaction.
 Records without provenance require explicit management deletion.
+
+## The journal file
+
+Writers append one line per record to `memory.jsonl`: a memory, a tombstone
+for a dropped or replaced memory, or a forget marker. Core rewrites the file
+to the forget markers plus the active records when the agent starts and
+whenever the dead records number at least 32 and at least as many as the
+active ones. The new file is written whole, synced and renamed over the old
+one. Forget markers are never removed.
+
+After a compaction the reason a record was dropped is only in the log. A
+record that replaced others keeps the first id of its chain in `root`, so a
+writer that pushes the same id again (`POST /memory` with an `id`) still
+replaces that record. The id of a record that was dropped with no replacement
+is forgotten; pushing it again creates a new record.
+
+The two checkpoint files (`memory-checkpoints.json`, `memory-excerpts.json`)
+list the history entries already processed. Entries no history file holds any
+more are removed from them as they grow.
+
+## Embeddings
+
+Every memory call to the embedding backend takes the caller's deadline. After
+a failed call the backend is left alone for 30 seconds: a record written in
+that time is saved at once without a vector, and an excerpt pass ends. An
+input the backend refuses (too long, for example) does not start the pause.
+
+Once a minute Core embeds up to 16 active records that have no vector, or one
+of another length than the backend now returns, as long as recall or search is
+on. Content the backend refused is not sent again until the next start.
 
 ## Cost and bounds
 

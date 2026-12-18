@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -42,7 +43,7 @@ func TestIntegration_OllamaEmbeddingMemoryStoreSmoke(t *testing.T) {
 		t.Fatalf("embedding dim = %d, want %d", ms.backend.Dim, dim)
 	}
 
-	emb, err := ms.embed("Apteva local memory embedding smoke test")
+	emb, err := ms.embed(context.Background(), "Apteva local memory embedding smoke test")
 	if err != nil {
 		t.Fatalf("live Ollama embed failed: %v", err)
 	}
