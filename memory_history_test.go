@@ -166,11 +166,11 @@ func TestMemoryHistoryScopesSourcesAndIdempotentWrites(t *testing.T) {
 	writeMemoryHistory(t, h, "chat-a", SessionEntry{Role: "user", Content: "Prefers cobalt"})
 	b := readMemoryBatch(t, h, "50")
 	args := map[string]string{"content": "Prefers cobalt", "tags": "preference", "source_ids": b.Entries[0].Source.EntryID, "scope": ""}
-	if r := h.remember(args); r.IsError {
+	if r := h.remember(context.Background(), args); r.IsError {
 		t.Fatal(r.Text)
 	}
 	restarted := newMemoryHistory(m, h.config)
-	if r := restarted.remember(args); r.IsError {
+	if r := restarted.remember(context.Background(), args); r.IsError {
 		t.Fatal(r.Text)
 	}
 	a := m.Active()
@@ -178,21 +178,21 @@ func TestMemoryHistoryScopesSourcesAndIdempotentWrites(t *testing.T) {
 		t.Fatalf("bad provenance: %+v", a)
 	}
 	args["source_ids"] = "fake"
-	if r := h.remember(args); !r.IsError {
+	if r := h.remember(context.Background(), args); !r.IsError {
 		t.Fatal("forged evidence accepted")
 	}
 	shared, err := m.Remember("Shared cobalt", nil, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := h.mutate(map[string]string{"id": shared, "reason": "remove"}, false); !r.IsError {
+	if r := h.mutate(context.Background(), map[string]string{"id": shared, "reason": "remove"}, false); !r.IsError {
 		t.Fatal("background changed shared memory")
 	}
 	edit := map[string]string{"old_id": a[0].ID, "content": "Prefers blue", "reason": "correction", "tags": "preference"}
-	if r := h.mutate(edit, true); r.IsError {
+	if r := h.mutate(context.Background(), edit, true); r.IsError {
 		t.Fatal(r.Text)
 	}
-	if r := restarted.mutate(edit, true); r.IsError {
+	if r := restarted.mutate(context.Background(), edit, true); r.IsError {
 		t.Fatal(r.Text)
 	}
 	if m.Count() != 2 {
@@ -208,10 +208,10 @@ func TestMemoryHistoryScopesSourcesAndIdempotentWrites(t *testing.T) {
 		t.Fatal("supersede lost sources")
 	}
 	drop := map[string]string{"id": updated.ID, "reason": "obsolete"}
-	if r := h.mutate(drop, false); r.IsError {
+	if r := h.mutate(context.Background(), drop, false); r.IsError {
 		t.Fatal(r.Text)
 	}
-	if r := restarted.mutate(drop, false); r.IsError {
+	if r := restarted.mutate(context.Background(), drop, false); r.IsError {
 		t.Fatal(r.Text)
 	}
 }
@@ -317,7 +317,7 @@ func TestMemoryForgetSourceDurableAndDeniesRelearning(t *testing.T) {
 	m, h := newHistoryTestStore(t)
 	writeMemoryHistory(t, h, "chat-a", SessionEntry{Role: "user", Content: "cobalt secret"})
 	readMemoryBatch(t, h, "50")
-	if r := h.remember(map[string]string{"content": "cobalt secret"}); r.IsError {
+	if r := h.remember(context.Background(), map[string]string{"content": "cobalt secret"}); r.IsError {
 		t.Fatal(r.Text)
 	}
 	// Even an explicitly shared derivative keeps lineage and must be forgotten.
@@ -342,7 +342,7 @@ func TestMemoryForgetSourceDurableAndDeniesRelearning(t *testing.T) {
 	if _, err := reloaded.Remember("relearn", nil, 1, MemoryMetadata{Scope: "chat-a"}); err == nil {
 		t.Fatal("relearned forgotten source")
 	}
-	if r := h.remember(map[string]string{"content": "cobalt again"}); !r.IsError {
+	if r := h.remember(context.Background(), map[string]string{"content": "cobalt again"}); !r.IsError {
 		t.Fatal("pending batch relearned forgotten source")
 	}
 	if b := readMemoryBatch(t, h, "50"); b != nil {

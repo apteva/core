@@ -58,6 +58,10 @@ func (ms *MemoryStore) forgottenLocked(thread string) bool {
 	if thread == "" {
 		return false
 	}
+	if ms.forgotten != nil {
+		return ms.forgotten[thread]
+	}
+	// Only a store built without load() gets here, before its first write.
 	for _, record := range ms.records {
 		if record.ForgottenThread == thread {
 			return true

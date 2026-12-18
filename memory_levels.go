@@ -8,7 +8,9 @@ import (
 // Memory levels. Every level reads and writes the same journal; a level only
 // decides which writers may add records and how a thread reads them back.
 //
-//	off          nothing writes except the management API; nothing is recalled
+//	off          nothing writes except the management API; nothing is recalled.
+//	             The older `unconscious` flag does not start the learner here;
+//	             only an explicit write.learner does.
 //	notes        the agent saves and searches its own memory with tools
 //	notes+flush  notes, plus facts saved when context is about to be compacted
 //	retrieval    notes+flush, plus passages of new history stored without a model
@@ -127,7 +129,7 @@ func cloneBool(v *bool) *bool {
 
 // resolveMemorySettings expands a level into its switches and applies the
 // single-switch overrides. unconscious is the older boolean; it still turns the
-// learner on unless write.learner says otherwise.
+// learner on unless the level is off or write.learner says otherwise.
 func resolveMemorySettings(cfg *MemoryConfig, unconscious bool) MemorySettings {
 	s := MemorySettings{Recall: true, Learner: unconscious, Scope: MemoryScopeThread, Embeddings: MemoryEmbeddingsAuto}
 	if cfg == nil {
@@ -137,7 +139,7 @@ func resolveMemorySettings(cfg *MemoryConfig, unconscious bool) MemorySettings {
 	s.Level = cfg.Level
 	switch cfg.Level {
 	case MemoryLevelOff:
-		s.Recall = false
+		s.Recall, s.Learner = false, false
 	case MemoryLevelNotes:
 		s.Explicit, s.Search = true, true
 	case MemoryLevelNotesFlush:
@@ -214,8 +216,10 @@ func memoryWriteScope(settings MemorySettings, thread string) string {
 // retrieval actually runs on, and how many active records each writer made.
 func (t *Thinker) memoryStatus() map[string]any {
 	settings := t.config.MemorySettings()
+	// No level named, with or without a memory block, is the behaviour from
+	// before levels existed plus whatever single switches the block sets.
 	level := settings.Level
-	if !settings.Configured {
+	if level == "" {
 		level = "legacy"
 	}
 	out := map[string]any{
@@ -240,6 +244,9 @@ func (t *Thinker) memoryStatus() map[string]any {
 		origins[memoryRecordOrigin(record)]++
 	}
 	out["records"] = origins
+	// Active records matched by their words only, because they have no vector
+	// from the current backend. The backfill works through them.
+	out["without_embedding"] = t.memory.MissingEmbeddings()
 	// The learner starts and stops with the process; a changed switch waits
 	// for the next start.
 	learnerRunning := false

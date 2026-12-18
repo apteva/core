@@ -172,33 +172,40 @@ func registerSystemTools(registry *ToolRegistry, memory *MemoryStore, configs ..
 
 	// ---- memory_remember -------------------------------------------------
 	registry.Register(&ToolDef{
-		Name:        "memory_remember",
-		Description: "Append a new memory. content is the statement to remember. tags are free-form labels (you choose what dimensions matter — common ones: identity, preference, decision, person, project, procedure, lesson). Lessons describe applicability, observed outcomes, a supported approach and evidence limits; use existing source_ids for provenance. weight (0.0–1.0) is your confidence + importance estimate.",
-		Syntax:      `[[memory_remember content="User prefers terse replies" tags="preference" weight="0.85" source_ids="entry-id"]]`,
-		Rules:       "Use memory_search before writing when a duplicate or conflict is plausible. Fresh explicit user statements may be remembered directly. If a similar memory exists with stale wording, use memory_supersede instead. Weight high (0.8–0.95) for user-stated facts, medium (0.5–0.75) for inferred patterns, low (0.2–0.4) for uncertain hunches you'll let decay if not confirmed.",
-		Core:        true,
-		SystemOnly:  true,
-		Handler:     history.remember})
+		Name:           "memory_remember",
+		Description:    "Append a new memory. content is the statement to remember. tags are free-form labels (you choose what dimensions matter — common ones: identity, preference, decision, person, project, procedure, lesson). Lessons describe applicability, observed outcomes, a supported approach and evidence limits; use existing source_ids for provenance. weight (0.0–1.0) is your confidence + importance estimate.",
+		Syntax:         `[[memory_remember content="User prefers terse replies" tags="preference" weight="0.85" source_ids="entry-id"]]`,
+		Rules:          "Use memory_search before writing when a duplicate or conflict is plausible. Fresh explicit user statements may be remembered directly. If a similar memory exists with stale wording, use memory_supersede instead. Weight high (0.8–0.95) for user-stated facts, medium (0.5–0.75) for inferred patterns, low (0.2–0.4) for uncertain hunches you'll let decay if not confirmed.",
+		Core:           true,
+		SystemOnly:     true,
+		Handler:        func(args map[string]string) ToolResponse { return history.remember(context.Background(), args) },
+		HandlerContext: history.remember})
 
 	// ---- memory_supersede ------------------------------------------------
 	registry.Register(&ToolDef{
 		Name:        "memory_supersede",
-		Description: "Replace an existing memory with a new one. Old memory's id is tombstoned (audit trail preserved on disk); future recall returns only the new one. Use when wording was stale, a fact changed, or several memories should collapse into one.",
+		Description: "Replace an existing memory with a new one. The old memory is retired; future recall returns only the new one. Use when wording was stale, a fact changed, or several memories should collapse into one.",
 		Syntax:      `[[memory_supersede old_id="0193abc..." content="User corrected their preference" tags="preference" weight="0.9" reason="explicit correction" source_ids="entry-id"]]`,
 		Rules:       "old_id from memory_search/memory_list. reason is REQUIRED — it goes into the audit log. Tags and weight default to the new memory's choice (typically same or higher than the old).",
 		Core:        true,
 		SystemOnly:  true,
-		Handler:     func(args map[string]string) ToolResponse { return history.mutate(args, true) }})
+		Handler:     func(args map[string]string) ToolResponse { return history.mutate(context.Background(), args, true) },
+		HandlerContext: func(ctx context.Context, args map[string]string) ToolResponse {
+			return history.mutate(ctx, args, true)
+		}})
 
 	// ---- memory_drop -----------------------------------------------------
 	registry.Register(&ToolDef{
 		Name:        "memory_drop",
 		Description: "Tombstone a memory. Use for: tasks that are done, ephemera that snuck in, fabrications you noticed, PII the user asked to forget.",
 		Syntax:      `[[memory_drop id="0193abc..." reason="task completed 2026-04-25"]]`,
-		Rules:       "id from memory_search/memory_list. reason is REQUIRED — silent drops aren't allowed; the operator deserves an audit trail. Tombstone records stay on disk; recall just skips them.",
+		Rules:       "id from memory_search/memory_list. reason is REQUIRED — silent drops aren't allowed; it is written to the log for the operator.",
 		Core:        true,
 		SystemOnly:  true,
-		Handler:     func(args map[string]string) ToolResponse { return history.mutate(args, false) }})
+		Handler:     func(args map[string]string) ToolResponse { return history.mutate(context.Background(), args, false) },
+		HandlerContext: func(ctx context.Context, args map[string]string) ToolResponse {
+			return history.mutate(ctx, args, false)
+		}})
 
 	registry.Register(&ToolDef{
 		Name: "history_search", Core: true,

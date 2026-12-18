@@ -111,7 +111,7 @@ func TestIntegration_Embedding(t *testing.T) {
 	apiKey := getAPIKey(t)
 
 	ms := NewMemoryStore(apiKey)
-	emb, err := ms.embed("Hello world")
+	emb, err := ms.embed(context.Background(), "Hello world")
 	if err != nil {
 		t.Fatalf("embed() error: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestIntegration_EmbeddingSimilarity(t *testing.T) {
 	}
 	for _, text := range texts {
 		go func(s string) {
-			e, err := ms.embed(s)
+			e, err := ms.embed(context.Background(), s)
 			ch <- embResult{e, err}
 		}(text)
 	}
@@ -156,9 +156,9 @@ func TestIntegration_EmbeddingSimilarity(t *testing.T) {
 	}
 
 	// We sent them in order but received concurrently — re-embed to get deterministic order
-	emb1, _ := ms.embed(texts[0])
-	emb2, _ := ms.embed(texts[1])
-	emb3, _ := ms.embed(texts[2])
+	emb1, _ := ms.embed(context.Background(), texts[0])
+	emb2, _ := ms.embed(context.Background(), texts[1])
+	emb3, _ := ms.embed(context.Background(), texts[2])
 
 	simRelated := cosineSimilarity(emb1, emb2)
 	simUnrelated := cosineSimilarity(emb1, emb3)

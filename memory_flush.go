@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -16,17 +17,17 @@ import (
 // go to the same journal as every other memory.
 
 // A flush is a bounded write: one compaction cannot add more than this many
-// records, whatever the model returns.
-const memoryFlushMaxFacts = 20
+// records, whatever the model returns. The prompt asks for the same number.
+const memoryFlushMaxFacts = 10
 
-const memoryFlushPrompt = `The agent conversation below is about to be replaced by a short summary. Before that happens, list the facts from it that should still be known in later, unrelated conversations.
+var memoryFlushPrompt = `The agent conversation below is about to be replaced by a short summary. Before that happens, list the facts from it that should still be known in later, unrelated conversations.
 
 Keep: what the user said about themselves or their organisation, lasting preferences, corrections to the agent, decisions that stay in force, standing instructions, and lessons about what works or fails.
 Leave out: the progress and state of the current task, one-off details, and anything the conversation does not actually say.
 
 Write each fact as one self-contained sentence that makes sense without this conversation. Do not invent anything.
 
-Answer with a JSON array only, at most ` + "10" + ` items, each {"content": "...", "tags": ["..."]}. Answer [] when nothing is worth keeping.`
+Answer with a JSON array only, at most ` + strconv.Itoa(memoryFlushMaxFacts) + ` items, each {"content": "...", "tags": ["..."]}. Answer [] when nothing is worth keeping.`
 
 type flushedFact struct {
 	Content string   `json:"content"`
@@ -92,7 +93,7 @@ func (t *Thinker) flushMemoryBeforeCompaction(ctx context.Context, provider LLMP
 	facts := parseFlushedFacts(resp.Text)
 	saved := 0
 	for _, fact := range facts {
-		if history.saveFlushed(t.threadID, settings, fact) {
+		if history.saveFlushed(flushCtx, t.threadID, settings, fact) {
 			saved++
 		}
 	}
@@ -107,7 +108,7 @@ func (t *Thinker) flushMemoryBeforeCompaction(ctx context.Context, provider LLMP
 
 // saveFlushed stores one flushed fact unless the thread can already see the
 // same statement. It reports whether a record was written.
-func (h *memoryHistory) saveFlushed(thread string, settings MemorySettings, fact flushedFact) bool {
+func (h *memoryHistory) saveFlushed(ctx context.Context, thread string, settings MemorySettings, fact flushedFact) bool {
 	scope := memoryWriteScope(settings, thread)
 	key, _ := json.Marshal([]any{thread, scope, normalizeMemoryContent(fact.Content)})
 	sum := sha256.Sum256(key)
@@ -115,7 +116,7 @@ func (h *memoryHistory) saveFlushed(thread string, settings MemorySettings, fact
 	if h.store.HasID(id) || h.store.holdsContent(fact.Content, thread) {
 		return false
 	}
-	_, err := h.store.RememberWithID(id, fact.Content, fact.Tags, 0, MemoryMetadata{
+	_, err := h.store.RememberWithIDContext(ctx, id, fact.Content, fact.Tags, 0, MemoryMetadata{
 		Scope:   scope,
 		Origin:  MemoryOriginFlush,
 		Sources: []MemorySource{{ThreadID: thread, EntryID: "memory:" + id, Role: "flush"}},
