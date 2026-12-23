@@ -152,7 +152,7 @@ func (s *Session) ArchiveToolResults(msg Message) (Message, error) {
 		if !shouldArchiveToolResult(archived.ToolResults[i]) {
 			continue
 		}
-		result, err := s.archive.Archive(archived.ToolResults[i])
+		result, err := s.archive.ArchiveOrKeep(archived.ToolResults[i])
 		if err != nil {
 			return msg, err
 		}
@@ -177,7 +177,7 @@ func (s *Session) prepareEntryForDurability(entry SessionEntry) (SessionEntry, e
 		if !shouldArchiveToolResult(entry.ToolResults[i]) {
 			continue
 		}
-		result, err := s.archive.Archive(entry.ToolResults[i])
+		result, err := s.archive.ArchiveOrKeep(entry.ToolResults[i])
 		if err != nil {
 			return SessionEntry{}, err
 		}
@@ -282,7 +282,7 @@ func (s *Session) projectEntriesForModelLoad(entries []SessionEntry, toolResultB
 					archived.ContentIsPreview = false
 				}
 			} else {
-				archived, err = s.archive.Archive(original)
+				archived, err = s.archive.ArchiveOrKeep(original)
 			}
 			if err != nil {
 				archived = original
@@ -312,7 +312,7 @@ func (s *Session) archiveEntriesForDurability(entries []SessionEntry) ([]Session
 			if isToolResultSHA256(original.SHA256) && original.Content == "" && len(original.Images) == 0 && original.ContentIsPreview {
 				continue
 			}
-			archived, err := s.archive.Archive(original)
+			archived, err := s.archive.ArchiveOrKeep(original)
 			if err != nil {
 				return nil, false, fmt.Errorf("archive legacy tool result %q: %w", original.CallID, err)
 			}
@@ -761,7 +761,7 @@ func (s *Session) rewriteEntriesLocked(entries []SessionEntry) error {
 func (s *Session) archiveOriginalToolResults(entries []SessionEntry) error {
 	for _, entry := range entries {
 		for _, result := range entry.ToolResults {
-			if result.CallID == "" {
+			if result.CallID == "" || result.NotArchived {
 				continue
 			}
 			if result.SHA256 != "" || result.ArchiveRef != "" || result.ContentIsPreview {
@@ -781,7 +781,7 @@ func (s *Session) archiveOriginalToolResults(entries []SessionEntry) error {
 				result.SHA256 = original.SHA256
 				result.ArchiveRef = toolResultArchiveRef(original.SHA256)
 			}
-			if _, err := s.archive.Archive(result); err != nil {
+			if _, err := s.archive.ArchiveOrKeep(result); err != nil {
 				return fmt.Errorf("preserve original tool result %q: %w", result.CallID, err)
 			}
 		}

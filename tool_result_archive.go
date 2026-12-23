@@ -66,6 +66,7 @@ type ToolResultArchive struct {
 	callsPath  string
 	seenCalls  map[string]bool
 	callRefs   map[string]toolResultAuditRecord
+	epoch      uint64 // see archiveBudgets.epoch
 }
 
 func NewToolResultArchive(baseDir, threadID string) *ToolResultArchive {
@@ -81,9 +82,24 @@ func NewToolResultArchive(baseDir, threadID string) *ToolResultArchive {
 		callsPath:  safeSessionPath(callsDir, threadID),
 		seenCalls:  map[string]bool{},
 		callRefs:   map[string]toolResultAuditRecord{},
+		epoch:      archiveEpoch(root),
 	}
 	a.loadCallLedger()
 	return a
+}
+
+func (a *ToolResultArchive) root() string { return filepath.Join(a.historyDir, toolResultArchiveDir) }
+
+// lock takes the archive's mutex. A history reset deletes the files under a
+// live archive; what was indexed from them is forgotten here.
+func (a *ToolResultArchive) lock() {
+	epoch := archiveEpoch(a.root())
+	a.mu.Lock()
+	if epoch != a.epoch {
+		a.epoch = epoch
+		a.seenCalls = map[string]bool{}
+		a.callRefs = map[string]toolResultAuditRecord{}
+	}
 }
 
 func (a *ToolResultArchive) loadCallLedger() {
@@ -159,11 +175,33 @@ func (a *ToolResultArchive) objectPath(hash string) string {
 	return filepath.Join(a.historyDir, filepath.FromSlash(toolResultArchiveRef(hash)))
 }
 
+// Archive stores a payload that must not be lost and returns the result with
+// its reference, or an error.
 func (a *ToolResultArchive) Archive(result ToolResult) (ToolResult, error) {
+	return a.archive(result, true)
+}
+
+// ArchiveOrKeep is Archive for the results of ordinary tool calls. When the
+// archive is full it is not an error: the result comes back complete but
+// without a reference, and is persisted as a marked excerpt
+// (metadataOnlyArchivedToolResult).
+func (a *ToolResultArchive) ArchiveOrKeep(result ToolResult) (ToolResult, error) {
+	archived, err := a.archive(result, false)
+	if !errors.Is(err, errArchiveFull) {
+		return archived, err
+	}
+	if n := noteArchiveRefused(a.root()); n == 1 || n%100 == 0 {
+		logMsg("SESSION", fmt.Sprintf("[%s] a tool result was not archived (%d so far): %v", a.threadID, n, err))
+	}
+	result.OriginalChars, result.OriginalBytes, result.OriginalImageBytes = archived.OriginalChars, archived.OriginalBytes, archived.OriginalImageBytes
+	return result, nil
+}
+
+func (a *ToolResultArchive) archive(result ToolResult, headroom bool) (ToolResult, error) {
 	if a == nil {
 		return result, errors.New("tool result archive is unavailable")
 	}
-	a.mu.Lock()
+	a.lock()
 	defer a.mu.Unlock()
 
 	if result.SHA256 == "" || result.ArchiveRef == "" {
@@ -186,7 +224,7 @@ func (a *ToolResultArchive) Archive(result ToolResult) (ToolResult, error) {
 			OriginalImageBytes: result.OriginalImageBytes,
 			CreatedAt:          time.Now().UTC(),
 		}
-		if err := writeImmutableToolResultObject(a.objectPath(hash), object); err != nil {
+		if err := writeImmutableToolResultObject(a.objectPath(hash), object, headroom); err != nil {
 			return result, err
 		}
 	} else if !isToolResultSHA256(result.SHA256) {
@@ -197,13 +235,15 @@ func (a *ToolResultArchive) Archive(result ToolResult) (ToolResult, error) {
 		result.ArchiveRef = toolResultArchiveRef(result.SHA256)
 	}
 
-	if err := a.appendCallRecord(result); err != nil {
+	// The payload is stored; without room for its ledger line it is still
+	// found through the reference in the session history.
+	if err := a.appendCallRecord(result); err != nil && !errors.Is(err, errArchiveFull) {
 		return result, err
 	}
 	return result, nil
 }
 
-func writeImmutableToolResultObject(target string, object archivedToolResultObject) error {
+func writeImmutableToolResultObject(target string, object archivedToolResultObject, headroom bool) error {
 	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -224,7 +264,7 @@ func writeImmutableToolResultObject(target string, object archivedToolResultObje
 		return fmt.Errorf("tool archive object exceeds size limit")
 	}
 	root := filepath.Dir(filepath.Dir(filepath.Dir(dir)))
-	release, err := reserveArchiveBytes(root, int64(len(encoded)))
+	release, err := reserveArchiveBytes(root, int64(len(encoded)), headroom)
 	if err != nil {
 		return err
 	}
@@ -284,27 +324,18 @@ func (a *ToolResultArchive) appendCallRecord(result ToolResult) error {
 		return err
 	}
 	encoded = append(encoded, '\n')
-	release, err := reserveArchiveBytes(filepath.Join(a.historyDir, toolResultArchiveDir), int64(len(encoded)))
+	release, err := reserveArchiveBytes(a.root(), int64(len(encoded)), true)
 	if err != nil {
 		return err
 	}
 	committed := false
 	defer func() { release(committed) }()
-	f, err := os.OpenFile(a.callsPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
+	// The directory is created with the archive, but a history reset deletes it.
+	if err := os.MkdirAll(filepath.Dir(a.callsPath), 0700); err != nil {
 		return err
 	}
-	_ = f.Chmod(0600)
-	_, err = f.Write(encoded)
-	if err == nil {
-		err = f.Sync()
-	}
-	closeErr := f.Close()
-	if err != nil {
+	if err := appendJournalBytes(a.callsPath, encoded); err != nil {
 		return err
-	}
-	if closeErr != nil {
-		return closeErr
 	}
 	committed = true
 	a.seenCalls[key] = true
@@ -335,7 +366,7 @@ func (a *ToolResultArchive) ArchiveChatImage(dataURL string) (string, bool) {
 		OriginalBytes:      len(data),
 		OriginalImageBytes: len(data),
 		CreatedAt:          time.Now().UTC(),
-	})
+	}, false)
 	if err != nil {
 		return "", false
 	}
@@ -394,7 +425,7 @@ func (a *ToolResultArchive) RefForCall(callID string) (string, bool) {
 	if a == nil {
 		return "", false
 	}
-	a.mu.Lock()
+	a.lock()
 	defer a.mu.Unlock()
 	record, ok := a.callRefs[strings.TrimSpace(callID)]
 	return record.ArchiveRef, ok
@@ -476,6 +507,10 @@ func projectArchivedToolResultText(result ToolResult, maxChars int) ToolResult {
 		projected.Content = deterministicToolResultExcerpt(result.Content, maxChars)
 		return projected
 	}
+	recovery := "Recover exact text with history_search(call_id=\"" + result.CallID + "\", offset=0)."
+	if result.ArchiveRef == "" && shouldArchiveToolResult(result) {
+		recovery = toolResultNotArchivedNote
+	}
 	header := strings.Join([]string{
 		"[OLDER TOOL RESULT - truncated by core]",
 		"tool=" + result.ToolName,
@@ -483,7 +518,7 @@ func projectArchivedToolResultText(result ToolResult, maxChars int) ToolResult {
 		"original_chars=" + strconv.Itoa(result.OriginalChars),
 		"original_bytes=" + strconv.Itoa(result.OriginalBytes),
 		"Incomplete excerpt, not a complete JSON response. Omitted text remains unknown.",
-		"Recover exact text with history_search(call_id=\"" + result.CallID + "\", offset=0).",
+		recovery,
 		"preview:",
 	}, "\n")
 	if len(header) >= maxChars {
@@ -496,7 +531,26 @@ func projectArchivedToolResultText(result ToolResult, maxChars int) ToolResult {
 	return projected
 }
 
+const (
+	toolResultNotArchivedNote = "The full result was not archived: the tool-result archive is full. The omitted text cannot be recovered."
+	// Well below the archive threshold, so the excerpt is never taken for a
+	// complete result that still has to be archived.
+	unarchivedToolResultChars = 8_000
+)
+
 func metadataOnlyArchivedToolResult(result ToolResult) ToolResult {
+	if result.ArchiveRef == "" {
+		// Nothing holds the payload, so history keeps what it can.
+		note := "[" + toolResultNotArchivedNote + "]"
+		if removed := toolImagesRemovedNote(toolImagesToNote(result.Images, result.ToolName), result.ToolName, "because the archive is full"); removed != "" {
+			note += "\n" + removed
+		}
+		result.Content = appendToolResultNote(deterministicToolResultExcerpt(result.Content, unarchivedToolResultChars), note)
+		result.Images = nil
+		result.ContentIsPreview = true
+		result.NotArchived = true
+		return result
+	}
 	result.Content = ""
 	result.Images = nil
 	result.ContentIsPreview = true

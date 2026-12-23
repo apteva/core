@@ -1169,6 +1169,7 @@ func (t *Thinker) releaseToolSlot() {
 }
 
 type thinkerRuntimeStatus struct {
+	pool                *ProviderPool // see statusPool
 	RealtimeProviders   []RealtimeProviderInfo
 	Iteration           int
 	Rate                ThinkRate
@@ -1237,6 +1238,7 @@ func (t *Thinker) publishRuntimeStatus() {
 		mcpNames = append(mcpNames, server.GetName())
 	}
 	t.runtimeStatus.Store(thinkerRuntimeStatus{
+		pool:                t.pool,
 		RealtimeProviders:   realtimeProviders,
 		Iteration:           t.iteration,
 		Rate:                t.rate,
