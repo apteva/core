@@ -2552,10 +2552,10 @@ func (t *Thinker) Run() {
 		return
 	default:
 	}
-	t.workerMilestone("ready", "")
-	defer t.workerMilestone("finished", "cancelled")
 	t.beginRuntime()
 	defer t.endRuntime()
+	t.workerMilestone("ready", "")
+	defer t.workerMilestone("finished", "cancelled")
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	t.runContextMu.Lock()
 	t.runCancel = cancelRun

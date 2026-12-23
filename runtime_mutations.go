@@ -81,17 +81,20 @@ func (t *Thinker) queueRuntimeMutationCommand(command runtimeMutation) (<-chan e
 	return command.done, nil
 }
 
+// beginRuntime hands the thinker's state to its loop. Until then a change, such
+// as a rename, is applied by its caller, so the loop must not read that state
+// before this returns.
 func (t *Thinker) beginRuntime() {
-	if t.threadID == "main" {
-		t.startParentReportRetry()
-		t.trackMissingMCP(nil)
-	}
 	t.mutationMu.Lock()
-	defer t.mutationMu.Unlock()
 	if t.mutationWake == nil {
 		t.mutationWake = make(chan struct{}, 1)
 	}
 	t.runtimeRunning = true
+	t.mutationMu.Unlock()
+	if t.threadID == "main" {
+		t.startParentReportRetry()
+		t.trackMissingMCP(nil)
+	}
 }
 func (t *Thinker) endRuntime() {
 	t.mutationMu.Lock()
