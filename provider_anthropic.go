@@ -27,36 +27,35 @@ func toMap(v any) (map[string]any, bool) {
 	return m, true
 }
 
-// applyMsgCacheControl tags the last text block of an anthropic message
-// with cache_control: ephemeral. Used to set a cache breakpoint at the
-// most recent turn so subsequent requests can prefix-match the entire
-// conversation up through it.
-//
-// Handles three content shapes:
-//   - string content: rewrite into a single text block carrying cache
-//   - []anthropicContentBlock: tag the last text block (or fall through
-//     to a structural rewrite if there isn't one to tag)
-//   - any other slice (e.g. []map[string]any from JSON round-tripping):
-//     no-op, the conversation tail will simply not be cached and the
-//     existing tools+system breakpoints still apply.
+// applyMsgCacheControl puts a cache breakpoint on the last block of a message,
+// so the next request can read the whole conversation up to it from cache.
+// Text, image, tool_use and tool_result blocks can carry one; in a tool loop
+// the last message holds only tool results. Empty text cannot be cached, and
+// replayed provider blocks go back exactly as they came.
+// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
 func applyMsgCacheControl(m *anthropicMessage) {
 	if m == nil {
 		return
 	}
+	marker := &anthropicCacheControl{Type: "ephemeral"}
 	switch c := m.Content.(type) {
 	case string:
-		m.Content = []anthropicContentBlock{
-			{Type: "text", Text: c, CacheControl: &anthropicCacheControl{Type: "ephemeral"}},
+		if c != "" {
+			m.Content = []anthropicContentBlock{{Type: "text", Text: c, CacheControl: marker}}
 		}
 	case []anthropicContentBlock:
-		// Tag the last text block — doing so on a tool_use/tool_result
-		// block is invalid; if there's no text block, leave it alone.
 		for i := len(c) - 1; i >= 0; i-- {
-			if c[i].Type == "text" {
-				c[i].CacheControl = &anthropicCacheControl{Type: "ephemeral"}
-				m.Content = c
-				return
+			switch c[i].Type {
+			case "text":
+				if c[i].Text == "" {
+					continue
+				}
+			case "image", "tool_use", "tool_result":
+			default:
+				continue
 			}
+			c[i].CacheControl = marker
+			return
 		}
 	}
 }
@@ -247,6 +246,7 @@ type anthropicRequest struct {
 	Tools        []any                  `json:"tools,omitempty"` // mixed: anthropicTool or provider builtin maps
 	Thinking     *anthropicThinking     `json:"thinking,omitempty"`
 	OutputConfig *anthropicOutputConfig `json:"output_config,omitempty"`
+	Container    string                 `json:"container,omitempty"` // code execution container of a paused turn
 }
 
 type anthropicThinking struct {
@@ -312,12 +312,13 @@ type anthropicSource struct {
 // --- Streaming response types ---
 
 type anthropicStreamEvent struct {
-	Type         string               `json:"type"`
-	Index        int                  `json:"index,omitempty"`
-	Delta        *anthropicDelta      `json:"delta,omitempty"`
-	ContentBlock *anthropicBlockStart `json:"content_block,omitempty"`
+	Type         string          `json:"type"`
+	Index        int             `json:"index,omitempty"`
+	Delta        *anthropicDelta `json:"delta,omitempty"`
+	ContentBlock json.RawMessage `json:"content_block,omitempty"`
 	Message      *struct {
-		Usage *struct {
+		Container *anthropicContainer `json:"container"`
+		Usage     *struct {
 			InputTokens   int `json:"input_tokens"`
 			OutputTokens  int `json:"output_tokens"`
 			CacheRead     int `json:"cache_read_input_tokens"`
@@ -337,32 +338,62 @@ type anthropicStreamEvent struct {
 }
 
 type anthropicDelta struct {
-	Type         string `json:"type"`
-	Text         string `json:"text,omitempty"`
-	Thinking     string `json:"thinking,omitempty"`     // thinking_delta
-	Signature    string `json:"signature,omitempty"`    // signature_delta
-	PartialJSON  string `json:"partial_json,omitempty"` // for tool_use input streaming
-	StopReason   string `json:"stop_reason,omitempty"`
-	StopSequence string `json:"stop_sequence,omitempty"`
+	Type         string          `json:"type"`
+	Text         string          `json:"text,omitempty"`
+	Thinking     string          `json:"thinking,omitempty"`     // thinking_delta
+	Signature    string          `json:"signature,omitempty"`    // signature_delta
+	PartialJSON  string          `json:"partial_json,omitempty"` // for tool_use input streaming
+	Citation     json.RawMessage `json:"citation,omitempty"`     // citations_delta
+	StopReason   string          `json:"stop_reason,omitempty"`
+	StopSequence string          `json:"stop_sequence,omitempty"`
+	StopDetails  *struct {
+		Category    string `json:"category"`
+		Explanation string `json:"explanation"`
+	} `json:"stop_details,omitempty"` // refusal
+	Container *anthropicContainer `json:"container,omitempty"`
+}
+
+type anthropicContainer struct {
+	ID string `json:"id"`
 }
 
 type anthropicBlockStart struct {
-	Type  string         `json:"type"` // "text", "thinking", "redacted_thinking", "tool_use", "server_tool_use", "code_execution_tool_result"
-	Text  string         `json:"text,omitempty"`
-	Data  string         `json:"data,omitempty"` // redacted_thinking
-	ID    string         `json:"id,omitempty"`   // tool_use
-	Name  string         `json:"name,omitempty"` // tool_use / server_tool_use
-	Input map[string]any `json:"input"`          // tool_use (may be empty at start)
-	// code_execution_tool_result fields
-	Content []struct {
-		Type   string `json:"type"`
-		Text   string `json:"text,omitempty"`
-		Output struct {
-			Stdout     string `json:"stdout,omitempty"`
-			Stderr     string `json:"stderr,omitempty"`
-			ReturnCode int    `json:"return_code"`
-		} `json:"output,omitempty"`
-	} `json:"content,omitempty"`
+	Type    string          `json:"type"` // "text", "thinking", "redacted_thinking", "tool_use", "server_tool_use", "*_tool_result"
+	Text    string          `json:"text,omitempty"`
+	Data    string          `json:"data,omitempty"`    // redacted_thinking
+	ID      string          `json:"id,omitempty"`      // tool_use
+	Name    string          `json:"name,omitempty"`    // tool_use / server_tool_use
+	Input   map[string]any  `json:"input"`             // tool_use (may be empty at start)
+	Content json.RawMessage `json:"content,omitempty"` // server tool result: a list of blocks, or one object
+}
+
+// codeResult reads the output of a code execution result block, which carries
+// either one result object or a list of blocks.
+func (b anthropicBlockStart) codeResult() (output, stderr string) {
+	type result struct {
+		Type      string `json:"type"`
+		Text      string `json:"text"`
+		Stdout    string `json:"stdout"`
+		Stderr    string `json:"stderr"`
+		ErrorCode string `json:"error_code"`
+		Output    struct {
+			Stdout string `json:"stdout"`
+			Stderr string `json:"stderr"`
+		} `json:"output"`
+	}
+	var results []result
+	if json.Unmarshal(b.Content, &results) != nil {
+		var one result
+		if json.Unmarshal(b.Content, &one) != nil {
+			return "", ""
+		}
+		results = []result{one}
+	}
+	for _, r := range results {
+		output += r.Text + r.Stdout + r.Output.Stdout
+		stderr += r.Stderr + r.Output.Stderr + r.ErrorCode
+	}
+	return output, stderr
 }
 
 // --- Chat implementation ---
@@ -493,9 +524,9 @@ func (p *AnthropicProvider) Chat(ctx context.Context, messages []Message, model 
 		}
 	}
 
-	// Third cache breakpoint: the last message's terminal text block.
-	// Tools + system + (optionally) the conversation up through the
-	// most recent turn = up to 4 cache breakpoints (Anthropic's limit).
+	// Third cache breakpoint: the last block of the last message.
+	// Tools + system + the conversation up through the most recent
+	// turn = 3 breakpoints, within Anthropic's limit of 4.
 	// Marking the last message means the next request's prefix can
 	// be served from cache up to and including this turn — only the
 	// tail (next user input) is uncached.
@@ -505,7 +536,7 @@ func (p *AnthropicProvider) Chat(ctx context.Context, messages []Message, model 
 
 	reqBody := anthropicRequest{
 		Model:     model,
-		MaxTokens: p.outputTokenLimit(model),
+		MaxTokens: outputLimitFromContext(ctx, p.outputTokenLimit(model)),
 		Stream:    true,
 		System:    systemContent,
 		Messages:  anthropicMsgs,
@@ -522,21 +553,132 @@ func (p *AnthropicProvider) Chat(ctx context.Context, messages []Message, model 
 		effectiveEffort = effort
 	}
 
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return ChatResponse{}, err
+	turn := &anthropicTurn{onChunk: onChunk, onThinking: onThinking, onToolChunk: onToolChunk, onToolReady: toolReadyObserverFromContext(ctx), replayable: true}
+	result := func() ChatResponse {
+		return ChatResponse{
+			Text:                     turn.text.String(),
+			Reasoning:                turn.reasoning.String(),
+			RequestedReasoningEffort: requestedEffort,
+			EffectiveReasoningEffort: effectiveEffort,
+			ServerResults:            turn.serverResults,
+			Usage:                    turn.usage,
+		}
 	}
-	if err := observeProviderRequest(ctx, p.Name(), model, body); err != nil {
-		return ChatResponse{}, err
+	for pauses := 0; ; pauses++ {
+		if err := p.streamRequest(ctx, reqBody, alwaysThinks, turn); err != nil {
+			return ChatResponse{Usage: turn.usage}, err
+		}
+		if turn.stopReason != "pause_turn" {
+			break
+		}
+		// The API stopped its own server tool loop. It goes on when the
+		// response is sent back unchanged with the same tools.
+		if pauses >= anthropicMaxPauses {
+			return ChatResponse{Usage: turn.usage}, fmt.Errorf("Anthropic paused the turn %d times without finishing it (pause_turn)", pauses+1)
+		}
+		content, err := turn.content()
+		if err != nil {
+			return ChatResponse{Usage: turn.usage}, err
+		}
+		logMsg("ANTHROPIC", fmt.Sprintf("turn paused, continuing it (%d)", pauses+1))
+		reqBody.Messages = append(reqBody.Messages, anthropicMessage{Role: "assistant", Content: content})
+		turn.replayable = false // the turn no longer comes from one response
+		if turn.container != "" {
+			reqBody.Container = turn.container
+		}
 	}
 
+	response := result()
+	switch turn.stopReason {
+	case "refusal":
+		reason := "refusal"
+		if turn.refusal != "" {
+			reason += ": " + turn.refusal
+		}
+		return ChatResponse{Usage: turn.usage}, &responseBlockedError{Provider: "Anthropic", Reason: reason, Detail: turn.refusalDetail}
+	case "schema_enforcement_failed":
+		return ChatResponse{Usage: turn.usage}, fmt.Errorf("Anthropic stopped the response: %s", turn.stopReason)
+	case "model_context_window_exceeded":
+		// Not a finished answer: the prompt left too little room for one.
+		return ChatResponse{Usage: turn.usage}, fmt.Errorf("Anthropic stopped the response: model_context_window_exceeded")
+	case "max_tokens":
+		// Tools are run only when the model stopped to call them.
+		cut := &outputTruncatedError{Provider: "Anthropic", Reason: turn.stopReason, Partial: response, Tools: turn.toolNames}
+		if p.maxOutputTokens == 0 {
+			cut.RaisedLimit = raisedOutputLimit(model, reqBody.MaxTokens, anthropicMaxTokens(model), turn.usage.contextTokens())
+		}
+		return ChatResponse{Usage: turn.usage}, cut
+	}
+	if turn.toolErr != nil {
+		return ChatResponse{Usage: turn.usage}, turn.toolErr
+	}
+	response.ToolCalls = turn.toolCalls
+	response.ProviderState = anthropicResponseState(turn.blocks, turn.replayable)
+	return validateProviderToolOutput(response)
+}
+
+// anthropicMaxPauses bounds how often one turn is resumed after pause_turn.
+const anthropicMaxPauses = 10
+
+// anthropicTurn collects one assistant turn. A turn the API pauses takes
+// several requests: text, usage and results add up, while blocks, the exact
+// content to send back, belong to the last request.
+type anthropicTurn struct {
+	onChunk, onThinking func(string)
+	onToolChunk         func(string, string, string)
+	onToolReady         toolReadyObserver
+
+	text, reasoning strings.Builder
+	usage           TokenUsage
+	toolCalls       []NativeToolCall
+	toolNames       []string // every client tool call that was started
+	toolErr         error    // a call whose input cannot be used
+	serverResults   []ServerToolResult
+	serverTool      string // server tool being executed
+	container       string
+	stopReason      string
+	refusal         string
+	refusalDetail   string
+
+	blocks     []map[string]any
+	replayable bool // no blocks besides thinking, text and tool_use
+}
+
+// content returns the response's blocks as they arrived, for sending back.
+func (turn *anthropicTurn) content() ([]json.RawMessage, error) {
+	var out []json.RawMessage
+	for _, block := range turn.blocks {
+		if block["type"] == "text" && block["text"] == "" {
+			continue // the API rejects empty text blocks
+		}
+		raw, err := json.Marshal(block)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, raw)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("Anthropic paused a turn without content")
+	}
+	return out, nil
+}
+
+// streamRequest sends one request and adds its response to the turn.
+func (p *AnthropicProvider) streamRequest(ctx context.Context, reqBody anthropicRequest, alwaysThinks bool, turn *anthropicTurn) error {
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+	if err := observeProviderRequest(ctx, p.Name(), reqBody.Model, body); err != nil {
+		return err
+	}
 	url := p.url
 	if url == "" {
 		url = "https://api.anthropic.com/v1/messages"
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
-		return ChatResponse{}, err
+		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", p.apiKey)
@@ -546,36 +688,13 @@ func (p *AnthropicProvider) Chat(ctx context.Context, messages []Message, model 
 	}
 	resp, err := tracedProviderHTTP(req)
 	if err != nil {
-		return ChatResponse{}, err
+		return err
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
-		return ChatResponse{}, fmt.Errorf("Anthropic API error %d: %s", resp.StatusCode, string(respBody))
+		return fmt.Errorf("Anthropic API error %d: %s", resp.StatusCode, string(respBody))
 	}
-
-	var full strings.Builder
-	var usage TokenUsage
-	var toolCalls []NativeToolCall
-	var serverResults []ServerToolResult
-	var currentServerTool string // name of server tool being executed
-	var stopReason string
-	completedStream := false
-
-	// Track current tool_use block being streamed
-	type pendingTool struct {
-		id   string
-		name string
-		json strings.Builder
-	}
-	var currentTool *pendingTool
-	var reasoning strings.Builder
-	// replay holds the assistant content blocks in stream order so a turn with
-	// thinking can be sent back unchanged. Unknown block types disable replay.
-	var replay []map[string]any
-	var currentBlock map[string]any
-	replayable := true
 
 	// Wrap resp.Body so a silent stream is killed after the idle window
 	// instead of hanging the thinker indefinitely. Each byte received
@@ -583,11 +702,32 @@ func (p *AnthropicProvider) Chat(ctx context.Context, messages []Message, model 
 	// fully silent stall (no SSE events, not even keepalives) trips it.
 	streamBody := newIdleReader(resp.Body, streamIdleTimeout(), nil)
 	defer streamBody.Close()
+	return turn.read(streamBody)
+}
 
-	onToolReady := toolReadyObserverFromContext(ctx)
-	scanner := bufio.NewScanner(streamBody)
-	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+// read parses one response stream into the turn.
+func (turn *anthropicTurn) read(stream io.Reader) error {
+	earlier := turn.usage
+	var usage TokenUsage
+	defer func() { turn.usage = joinTokenUsage(earlier, usage) }()
+	turn.stopReason, turn.blocks = "", nil
+	completedStream := false
 
+	var block map[string]any  // the block being streamed, as it will be sent back
+	var input strings.Builder // its tool input, as JSON text
+	blockType := func() string { kind, _ := block["type"].(string); return kind }
+	appendField := func(name, text string) {
+		current, _ := block[name].(string)
+		block[name] = current + text
+	}
+	tool := func() (name, id string) {
+		name, _ = block["name"].(string)
+		id, _ = block["id"].(string)
+		return name, id
+	}
+
+	scanner := bufio.NewScanner(stream)
+	scanner.Buffer(make([]byte, 1024*1024), 16*1024*1024) // a server tool result arrives in one event
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "data: ") {
@@ -603,134 +743,115 @@ func (p *AnthropicProvider) Chat(ctx context.Context, messages []Message, model 
 		switch event.Type {
 		case "error":
 			if event.Error != nil {
-				return ChatResponse{}, fmt.Errorf("Anthropic stream error (%s): %s", event.Error.Type, event.Error.Message)
+				return fmt.Errorf("Anthropic stream error (%s): %s", event.Error.Type, event.Error.Message)
 			}
-			return ChatResponse{}, fmt.Errorf("Anthropic stream error")
+			return fmt.Errorf("Anthropic stream error")
 		case "content_block_start":
-			if event.ContentBlock != nil {
-				currentBlock = nil
-				switch event.ContentBlock.Type {
-				case "thinking":
-					currentBlock = map[string]any{"type": "thinking", "thinking": "", "signature": ""}
-				case "redacted_thinking":
-					currentBlock = map[string]any{"type": "redacted_thinking", "data": event.ContentBlock.Data}
-				case "text":
-					currentBlock = map[string]any{"type": "text", "text": event.ContentBlock.Text}
-				case "tool_use":
-				default:
-					replayable = false
+			block = nil
+			input.Reset()
+			decoder := json.NewDecoder(bytes.NewReader(event.ContentBlock))
+			decoder.UseNumber()
+			if decoder.Decode(&block) != nil || block == nil {
+				return fmt.Errorf("invalid Anthropic content block")
+			}
+			turn.blocks = append(turn.blocks, block)
+			var start anthropicBlockStart
+			_ = json.Unmarshal(event.ContentBlock, &start)
+			switch start.Type {
+			case "thinking", "redacted_thinking":
+			case "text":
+				turn.text.WriteString(start.Text)
+				if start.Text != "" && turn.onChunk != nil {
+					turn.onChunk(start.Text)
 				}
-				if currentBlock != nil {
-					replay = append(replay, currentBlock)
+			case "tool_use":
+				turn.toolNames = append(turn.toolNames, start.Name)
+			case "server_tool_use":
+				// Built-in tool being executed server-side
+				turn.replayable = false
+				turn.serverTool = start.Name
+				if code, _ := start.Input["code"].(string); code != "" && turn.onChunk != nil {
+					turn.onChunk("\n→ " + start.Name + ": executing...\n")
 				}
-				switch event.ContentBlock.Type {
-				case "tool_use":
-					currentTool = &pendingTool{
-						id:   event.ContentBlock.ID,
-						name: event.ContentBlock.Name,
-					}
-				case "server_tool_use":
-					// Built-in tool being executed server-side
-					currentServerTool = event.ContentBlock.Name
-					code, _ := event.ContentBlock.Input["code"].(string)
-					if code != "" && onChunk != nil {
-						onChunk("\n→ " + currentServerTool + ": executing...\n")
-					}
-				case "code_execution_tool_result":
-					// Server tool result
-					var output, stderr string
-					for _, c := range event.ContentBlock.Content {
-						if c.Type == "text" {
-							output += c.Text
-						}
-						if c.Output.Stdout != "" {
-							output += c.Output.Stdout
-						}
-						if c.Output.Stderr != "" {
-							stderr += c.Output.Stderr
-						}
-					}
-					serverResults = append(serverResults, ServerToolResult{
-						ToolName: currentServerTool,
-						Output:   output,
-						Error:    stderr,
-					})
-					if onChunk != nil {
-						preview := output
-						if len(preview) > 200 {
-							preview = preview[:200] + "..."
-						}
-						onChunk("\n← " + currentServerTool + ": " + preview + "\n")
-					}
-					currentServerTool = ""
+			default:
+				turn.replayable = false
+				if !strings.HasSuffix(start.Type, "code_execution_tool_result") {
+					break
 				}
+				output, stderr := start.codeResult()
+				turn.serverResults = append(turn.serverResults, ServerToolResult{ToolName: turn.serverTool, Output: output, Error: stderr})
+				if turn.onChunk != nil {
+					preview := output
+					if len(preview) > 200 {
+						preview = preview[:200] + "..."
+					}
+					turn.onChunk("\n← " + turn.serverTool + ": " + preview + "\n")
+				}
+				turn.serverTool = ""
 			}
 		case "content_block_delta":
-			if event.Delta != nil {
-				if event.Delta.Type == "text_delta" && event.Delta.Text != "" {
-					full.WriteString(event.Delta.Text)
-					if onChunk != nil {
-						onChunk(event.Delta.Text)
-					}
-					if currentBlock != nil && currentBlock["type"] == "text" {
-						currentBlock["text"] = currentBlock["text"].(string) + event.Delta.Text
+			if event.Delta == nil || block == nil {
+				continue
+			}
+			switch event.Delta.Type {
+			case "text_delta":
+				if event.Delta.Text == "" {
+					continue
+				}
+				turn.text.WriteString(event.Delta.Text)
+				if turn.onChunk != nil {
+					turn.onChunk(event.Delta.Text)
+				}
+				if blockType() == "text" {
+					appendField("text", event.Delta.Text)
+				}
+			case "citations_delta":
+				if len(event.Delta.Citation) > 0 {
+					citations, _ := block["citations"].([]any)
+					block["citations"] = append(citations, event.Delta.Citation)
+				}
+			case "thinking_delta":
+				if blockType() != "thinking" {
+					continue
+				}
+				appendField("thinking", event.Delta.Thinking)
+				if event.Delta.Thinking != "" {
+					turn.reasoning.WriteString(event.Delta.Thinking)
+					if turn.onThinking != nil {
+						turn.onThinking(event.Delta.Thinking)
 					}
 				}
-				if event.Delta.Type == "thinking_delta" && currentBlock != nil && currentBlock["type"] == "thinking" {
-					currentBlock["thinking"] = currentBlock["thinking"].(string) + event.Delta.Thinking
-					if event.Delta.Thinking != "" {
-						reasoning.WriteString(event.Delta.Thinking)
-						if onThinking != nil {
-							onThinking(event.Delta.Thinking)
-						}
-					}
+			case "signature_delta":
+				if blockType() == "thinking" {
+					appendField("signature", event.Delta.Signature)
 				}
-				if event.Delta.Type == "signature_delta" && currentBlock != nil && currentBlock["type"] == "thinking" {
-					currentBlock["signature"] = currentBlock["signature"].(string) + event.Delta.Signature
-				}
-				if event.Delta.Type == "input_json_delta" && currentTool != nil {
-					logMsg("ANTHROPIC-STREAM", fmt.Sprintf("tool=%s chunk_len=%d chunk=%q", currentTool.name, len(event.Delta.PartialJSON), truncateStr(event.Delta.PartialJSON, 80)))
-					currentTool.json.WriteString(event.Delta.PartialJSON)
-					if onToolChunk != nil {
-						onToolChunk(currentTool.name, currentTool.id, event.Delta.PartialJSON)
+			case "input_json_delta":
+				input.WriteString(event.Delta.PartialJSON)
+				if blockType() == "tool_use" {
+					name, id := tool()
+					logMsg("ANTHROPIC-STREAM", fmt.Sprintf("tool=%s chunk_len=%d chunk=%q", name, len(event.Delta.PartialJSON), truncateStr(event.Delta.PartialJSON, 80)))
+					if turn.onToolChunk != nil {
+						turn.onToolChunk(name, id, event.Delta.PartialJSON)
 					}
 				}
 			}
 		case "content_block_stop":
-			if currentTool != nil {
-				// Parse accumulated JSON into args
-				args := make(map[string]string)
-				var raw map[string]any
-				if currentTool.json.Len() == 0 {
-					currentTool.json.WriteString("{}")
-				}
-				if err := json.Unmarshal([]byte(currentTool.json.String()), &raw); err != nil || raw == nil || currentTool.id == "" || currentTool.name == "" {
-					return ChatResponse{}, fmt.Errorf("invalid Anthropic tool call arguments or identity")
-				}
-				if err := json.Unmarshal([]byte(currentTool.json.String()), &raw); err == nil {
-					for k, v := range raw {
-						switch v.(type) {
-						case string:
-							args[k] = v.(string)
-						default:
-							b, _ := json.Marshal(v)
-							args[k] = string(b)
-						}
+			switch blockType() {
+			case "server_tool_use":
+				if input.Len() > 0 {
+					if !json.Valid([]byte(input.String())) {
+						return fmt.Errorf("invalid Anthropic server tool input")
 					}
+					block["input"] = json.RawMessage(input.String())
 				}
-				toolCalls = append(toolCalls, NativeToolCall{
-					ID:            currentTool.id,
-					Name:          currentTool.name,
-					Args:          args,
-					RawArgs:       currentTool.json.String(),
-					CanonicalArgs: json.RawMessage(currentTool.json.String()),
-				})
-				replay = append(replay, map[string]any{"type": "tool_use", "id": currentTool.id, "name": currentTool.name, "input": json.RawMessage(currentTool.json.String())})
-				notifyToolReady(onToolReady, currentTool.name, currentTool.id, currentTool.json.String())
-				currentTool = nil
+			case "tool_use":
+				turn.finishTool(block, input.String())
 			}
-			currentBlock = nil
+			block = nil
 		case "message_start":
+			if event.Message != nil && event.Message.Container != nil {
+				turn.container = event.Message.Container.ID
+			}
 			if event.Message != nil && event.Message.Usage != nil {
 				u := event.Message.Usage
 				// Anthropic reports three separate counts:
@@ -756,8 +877,16 @@ func (p *AnthropicProvider) Chat(ctx context.Context, messages []Message, model 
 		case "message_stop":
 			completedStream = true
 		case "message_delta":
-			if event.Delta != nil && event.Delta.StopReason != "" {
-				stopReason = event.Delta.StopReason
+			if d := event.Delta; d != nil {
+				if d.StopReason != "" {
+					turn.stopReason = d.StopReason
+				}
+				if d.StopDetails != nil {
+					turn.refusal, turn.refusalDetail = d.StopDetails.Category, d.StopDetails.Explanation
+				}
+				if d.Container != nil && d.Container.ID != "" {
+					turn.container = d.Container.ID
+				}
 			}
 			if event.Usage != nil {
 				usage.CompletionTokens = event.Usage.OutputTokens
@@ -772,29 +901,50 @@ func (p *AnthropicProvider) Chat(ctx context.Context, messages []Message, model 
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return ChatResponse{}, fmt.Errorf("Anthropic stream read error: %w", err)
+		return fmt.Errorf("Anthropic stream read error: %w", err)
 	}
-	if currentTool != nil {
-		reason := stopReason
+	if blockType() == "tool_use" && turn.stopReason != "max_tokens" {
+		name, _ := tool()
+		reason := turn.stopReason
 		if reason == "" {
 			reason = "stream ended"
 		}
-		return ChatResponse{}, fmt.Errorf("Anthropic response ended with incomplete tool input for %s after %d bytes (stop_reason=%s)", currentTool.name, currentTool.json.Len(), reason)
+		return fmt.Errorf("Anthropic response ended with incomplete tool input for %s after %d bytes (stop_reason=%s)", name, input.Len(), reason)
 	}
-
 	if !completedStream {
-		return ChatResponse{}, fmt.Errorf("Anthropic stream ended before message_stop")
+		return fmt.Errorf("Anthropic stream ended before message_stop")
 	}
-	return validateProviderToolOutput(ChatResponse{
-		Text:                     full.String(),
-		Reasoning:                reasoning.String(),
-		RequestedReasoningEffort: requestedEffort,
-		EffectiveReasoningEffort: effectiveEffort,
-		ToolCalls:                toolCalls,
-		ServerResults:            serverResults,
-		ProviderState:            anthropicResponseState(replay, replayable),
-		Usage:                    usage,
+	return nil
+}
+
+// finishTool turns a completed tool_use block into a call. Input that does not
+// parse is only an error if the response was not cut off, which the stream
+// says later.
+func (turn *anthropicTurn) finishTool(block map[string]any, input string) {
+	name, _ := block["name"].(string)
+	id, _ := block["id"].(string)
+	if strings.TrimSpace(input) == "" {
+		input = "{}"
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(input), &raw); err != nil || raw == nil || id == "" || name == "" {
+		turn.toolErr = fmt.Errorf("invalid Anthropic tool call arguments or identity")
+		return
+	}
+	args := make(map[string]string, len(raw))
+	for k, v := range raw {
+		if text, ok := v.(string); ok {
+			args[k] = text
+			continue
+		}
+		b, _ := json.Marshal(v)
+		args[k] = string(b)
+	}
+	block["input"] = json.RawMessage(input)
+	turn.toolCalls = append(turn.toolCalls, NativeToolCall{
+		ID: id, Name: name, Args: args, RawArgs: input, CanonicalArgs: json.RawMessage(input),
 	})
+	notifyToolReady(turn.onToolReady, name, id, input)
 }
 
 // anthropicResponseState keeps the turn's content blocks only when it holds
