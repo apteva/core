@@ -144,6 +144,18 @@ func estimatePreparedRequest(provider, model string, messages []Message, tools [
 			messages[i].Reasoning = ""
 		}
 	}
+	// No provider sends state stored under the old shared OpenAI name.
+	for i := range messages {
+		if state := messages[i].ProviderState; state != nil && state.Provider == legacyOpenAIResponsesStateProvider {
+			messages = append([]Message(nil), messages...)
+			for j := i; j < len(messages); j++ {
+				if state := messages[j].ProviderState; state != nil && state.Provider == legacyOpenAIResponsesStateProvider {
+					messages[j].ProviderState = nil
+				}
+			}
+			break
+		}
+	}
 	b := requestBudget{Provider: provider, Model: model, Stage: "prepared"}
 	for _, msg := range messages {
 		n := estimatedContextTokens([]Message{msg}) + 8

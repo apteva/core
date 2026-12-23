@@ -28,6 +28,7 @@ type responsesSessionProviderProfile struct {
 	retryAfterAuthError         bool
 	replaceIdentityOnRefresh    bool
 	validateRuntimeProvider     bool
+	endpointFromRuntimeToken    bool
 	defaultReasoningEffort      string
 	defaultReasoningSummary     string
 	allowXHighReasoning         bool
@@ -45,6 +46,7 @@ type responsesSessionSnapshot struct {
 	PrincipalID       string
 	LastTokenRefresh  time.Time
 	RefreshGeneration uint64
+	ForcedGeneration  uint64 // refreshes that made the server get a new token
 }
 
 type responsesRuntimeToken struct {
@@ -61,13 +63,13 @@ type responsesRuntimeToken struct {
 // clones. A refresh performed by any clone immediately updates every request
 // path and its identity headers.
 type responsesSessionState struct {
-	mu        sync.RWMutex
-	refreshMu sync.Mutex
-	value     responsesSessionSnapshot
+	mu         sync.RWMutex
+	refreshing chan struct{} // held by the one request that is refreshing
+	value      responsesSessionSnapshot
 }
 
 func newResponsesSessionState(value responsesSessionSnapshot) *responsesSessionState {
-	return &responsesSessionState{value: value}
+	return &responsesSessionState{value: value, refreshing: make(chan struct{}, 1)}
 }
 
 func (s *responsesSessionState) snapshot() responsesSessionSnapshot {
@@ -76,7 +78,7 @@ func (s *responsesSessionState) snapshot() responsesSessionSnapshot {
 	return s.value
 }
 
-func (s *responsesSessionState) updateFromRuntimeToken(token responsesRuntimeToken, replaceIdentity bool) {
+func (s *responsesSessionState) updateFromRuntimeToken(token responsesRuntimeToken, replaceIdentity, forced bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.value.AccessToken = strings.TrimSpace(token.AccessToken)
@@ -94,10 +96,13 @@ func (s *responsesSessionState) updateFromRuntimeToken(token responsesRuntimeTok
 	}
 	s.value.LastTokenRefresh = time.Now()
 	s.value.RefreshGeneration++
+	if forced {
+		s.value.ForcedGeneration++
+	}
 }
 
 var openAICodexSessionProviderProfile = responsesSessionProviderProfile{
-	responseStateProvider:       openAIResponsesStateProvider,
+	responseStateProvider:       openAICodexStateProvider,
 	subscriptionBacked:          true,
 	advertiseBuiltinTools:       false,
 	allowConfiguredBuiltinTools: true,
@@ -122,6 +127,7 @@ var grokBuildSessionProviderProfile = responsesSessionProviderProfile{
 	retryAfterAuthError:         true,
 	replaceIdentityOnRefresh:    true,
 	validateRuntimeProvider:     true,
+	endpointFromRuntimeToken:    true,
 	defaultReasoningEffort:      "high",
 	defaultReasoningSummary:     "concise",
 	allowXHighReasoning:         true,
@@ -236,20 +242,26 @@ func unsupportedResponsesServiceTier(status int, body string) bool {
 		(strings.Contains(lower, "service_tier") && strings.Contains(lower, "unsupported"))
 }
 
+// session returns the credentials this provider shares with its clones. Every
+// request runs on a clone, so a token refreshed there has to reach the others.
+func (p *OpenAINativeProvider) session() *responsesSessionState {
+	p.sessionStateMu.Lock()
+	defer p.sessionStateMu.Unlock()
+	if p.sessionState == nil {
+		p.sessionState = newResponsesSessionState(responsesSessionSnapshot{AccessToken: p.apiKey, AccountID: p.accountID})
+	}
+	return p.sessionState
+}
+
 func (p *OpenAINativeProvider) currentSessionSnapshot() responsesSessionSnapshot {
-	if p.sessionState != nil {
-		return p.sessionState.snapshot()
-	}
-	p.tokenMu.RLock()
-	defer p.tokenMu.RUnlock()
-	return responsesSessionSnapshot{
-		AccessToken: p.apiKey, ResponsesURL: p.responsesURL,
-		AccountID: p.accountID, LastTokenRefresh: p.lastTokenRefresh,
-	}
+	return p.session().snapshot()
 }
 
 func (p *OpenAINativeProvider) responsesEndpoint() string {
 	if url := strings.TrimSpace(p.currentSessionSnapshot().ResponsesURL); url != "" {
+		return url
+	}
+	if url := strings.TrimSpace(p.responsesURL); url != "" {
 		return url
 	}
 	return "https://api.openai.com/v1/responses"
@@ -266,6 +278,9 @@ func (p *OpenAINativeProvider) retriesAfterAuthError() bool {
 func (p *OpenAINativeProvider) responseStateProvider() string {
 	if p.sessionProfile != nil && p.sessionProfile.responseStateProvider != "" {
 		return p.sessionProfile.responseStateProvider
+	}
+	if p.Name() == "openai-codex" {
+		return openAICodexStateProvider
 	}
 	return openAIResponsesStateProvider
 }
