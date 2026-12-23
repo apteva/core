@@ -182,7 +182,7 @@ func TestRendererProgressWireRetainsEvidenceAndRejectsStaleGeneration(t *testing
 	defer peer.Close()
 	done := make(chan error, 1)
 	go func() {
-		done <- runRealtimeAudioBridgeReader(context.Background(), &realtimeBridgeSocket{conn: conn}, &audioBridgeRegistration{}, api, "voice")
+		done <- runRealtimeAudioBridgeReader(context.Background(), &realtimeBridgeSocket{conn: conn}, &audioBridgeRegistration{}, api, func() string { return "voice" })
 	}()
 	for _, payload := range []string{
 		`{"type":"playback.progress","item_id":"old-output","audio_end_ms":20,"session_generation":2,"evidence":"carrier_mark"}`,
@@ -240,7 +240,7 @@ func TestRendererClearedAfterOverflowIsIdempotentForNewerReply(t *testing.T) {
 	socket.conn = conn
 	done := make(chan error, 1)
 	go func() {
-		done <- runRealtimeAudioBridgeReader(context.Background(), socket, &audioBridgeRegistration{}, api, "voice")
+		done <- runRealtimeAudioBridgeReader(context.Background(), socket, &audioBridgeRegistration{}, api, func() string { return "voice" })
 	}()
 	cleared := `{"type":"playback.cleared","item_id":"old","session_generation":3,"scope":"local","reason":"discarded_after_cancel","local_discarded_ms":20}`
 	for range 2 {
