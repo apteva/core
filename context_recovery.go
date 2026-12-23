@@ -90,7 +90,10 @@ func projectBulkyContext(messages []Message, ref string, protected ...map[string
 // Context checkpoints do not erase the source: callers archive the full
 // pre-recovery request first. The session revision invalidates any background
 // summary already in flight; recovery must not wait on its remote model call.
-func (s *Session) checkpointRecoveredContext(messages []Message) (string, error) {
+//
+// live is the number of messages the conversation had before it was reduced.
+// Journal entries before those, and every earlier summary, stay in the journal.
+func (s *Session) checkpointRecoveredContext(messages []Message, live int) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Preserve the complete journal, including entries outside the live tail.
@@ -116,10 +119,20 @@ func (s *Session) checkpointRecoveredContext(messages []Message) (string, error)
 			}
 		}
 	}
-	entries := make([]SessionEntry, 0, len(messages)+1)
+	kept := old[:liveWindowStart(old, live)]
+	entries := make([]SessionEntry, 0, len(messages)+len(kept)+2)
 	// System records are ignored by LoadTail but keep the archive discoverable
 	// and preserve the complete consumed-event ledger used during restart.
 	entries = append(entries, SessionEntry{Sequence: s.nextSeq + 1, Role: "system", Timestamp: time.Now(), Content: "Context recovery journal archive: " + archived.ArchiveRef, EventIDs: priorIDs})
+	for _, e := range kept {
+		if e.Role != "system" {
+			entries = append(entries, e)
+		}
+	}
+	if len(entries) > 1 && entries[len(entries)-1].Role != "_compacted" {
+		// An empty summary marks where the live conversation begins.
+		entries = append(entries, SessionEntry{Role: "_compacted", Timestamp: time.Now()})
+	}
 	seq := s.nextSeq + 1
 	for _, m := range messages {
 		if m.Role == "system" || m.RequestContext {
@@ -260,7 +273,7 @@ func (t *Thinker) recoverOversizedRequest(ctx context.Context, provider LLMProvi
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	historyRef, err := t.session.checkpointRecoveredContext(durable)
+	historyRef, err := t.session.checkpointRecoveredContext(durable, liveMessageCount(t.messages))
 	if err != nil {
 		return nil, fmt.Errorf("persist reduced context: %w", err)
 	}

@@ -59,6 +59,7 @@ func resetThinkerContextNow(t *Thinker) (contextResetResult, error) {
 	if len(t.messages) > 1 {
 		t.messages = t.messages[:1]
 	}
+	t.clearPreviousContext()
 	t.requestContext.reset()
 	t.resetPromptCache("manual_context_reset")
 	t.toolResultMu.Lock()
@@ -186,7 +187,7 @@ func (a *APIServer) status(w http.ResponseWriter, r *http.Request) {
 		"core_build_time":       BuildTime,
 		"iteration":             status.Iteration,
 		"rate":                  formatSleep(status.Sleep),
-		"next_wake_at":          formatNextWakeAt(status.NextWakeAt),
+		"next_wake_at":          formatNextWakeAt(status.nextActivityAt()),
 		"model":                 status.Model.String(),
 		"reasoning":             status.Reasoning.String(),
 		"threads":               a.thinker.threads.Count() + 1, // +1 for main
@@ -260,7 +261,7 @@ func (a *APIServer) threads(w http.ResponseWriter, r *http.Request) {
 		MCPNames:   mainMCPs,
 		Iteration:  status.Iteration,
 		Rate:       status.Rate.String(),
-		NextWakeAt: formatNextWakeAt(status.NextWakeAt),
+		NextWakeAt: formatNextWakeAt(status.nextActivityAt()),
 		Model:      status.Model.String(),
 		Reasoning:  status.Reasoning.String(),
 		Age:        formatAge(time.Since(a.startTime)),

@@ -36,7 +36,7 @@ func TestCompactionPreservesJournalOnlyResultsByOriginalCallID(t *testing.T) {
 			}
 			// Only the current instruction is in the replacement live context.
 			if recovery {
-				if _, err := session.checkpointRecoveredContext([]Message{{Role: "user", Content: "Current instruction stays."}}); err != nil {
+				if _, err := session.checkpointRecoveredContext([]Message{{Role: "user", Content: "Current instruction stays."}}, 1000); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -108,7 +108,7 @@ func TestRecoveryCheckpointDoesNotArchivePreviewAsOriginal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.checkpointRecoveredContext([]Message{{Role: "user", Content: "summary"}}); err == nil {
+	if _, err := session.checkpointRecoveredContext([]Message{{Role: "user", Content: "summary"}}, 1000); err == nil {
 		t.Fatal("checkpoint indexed an incomplete preview as the original")
 	}
 	after, err := os.ReadFile(session.path)

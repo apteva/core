@@ -56,7 +56,7 @@ Default port: `3210` (set with `API_PORT` env var)
 | `/events` | GET | SSE stream of telemetry events |
 | `/event` | POST | Inject a message to a thread |
 | `/config` | GET/PUT | Read/update config (directive, MCP servers, providers) |
-| `/pause` | POST | Toggle pause/resume |
+| `/pause` | POST | Toggle pause/resume for main and every thread below it. A message to main resumes all of them; a tool result does not |
 
 ## Core Tools
 
@@ -106,7 +106,9 @@ Conversation history persists across restarts:
 
 - JSONL files per thread: `history/main.jsonl`, `history/<thread>.jsonl`
 - Last 50 messages loaded on startup
-- Auto-compaction at 500 messages (keeps 100 recent + summaries)
+- Auto-compaction at 500 messages (keeps 100 recent + summaries). Only messages the summary covers are removed; a long history is summarized over several passes, and failed attempts back off from one minute to one hour
+- After a restart, a thread whose last input or tool result was not answered continues at once. A tool call that was running gets a result saying it was interrupted and may or may not have taken effect
+- After a model outage, a thread tries again by itself after 1, 2, 4… up to 30 minutes, and at once on an event or a configuration change
 - Thread history deleted on `[[done]]` or `[[kill]]`
 
 ## Providers

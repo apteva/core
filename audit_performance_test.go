@@ -387,10 +387,10 @@ func TestPerfAuditBarrierDelaysNewInstruction(t *testing.T) {
 	var texts []string
 	var parts []ContentPart
 	start := time.Now()
-	th.waitForPendingTools(&results, &texts, &parts, 150*time.Millisecond)
+	th.waitForPendingTools(&results, &texts, &parts, time.Minute)
 	elapsed := time.Since(start)
-	if elapsed >= 140*time.Millisecond {
-		t.Fatalf("fresh instruction waited %s for unrelated pending tool; production barrier is 3 seconds", elapsed)
+	if elapsed >= operatorInterruptGrace+500*time.Millisecond {
+		t.Fatalf("fresh instruction waited %s for unrelated pending tool", elapsed)
 	}
 }
 

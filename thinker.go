@@ -756,6 +756,7 @@ type APIEvent struct {
 	Message   string    `json:"message,omitempty"`
 	Iteration int       `json:"iteration,omitempty"`
 	Duration  string    `json:"duration,omitempty"`
+	seq       int       // position among all events ever logged
 }
 
 // ToolHandler processes parsed tool calls from a thought. Returns replies, tool names logged, and tool results for inline-handled tools.
@@ -1011,6 +1012,20 @@ type Thinker struct {
 	runtimeStatus atomic.Value // thinkerRuntimeStatus
 	contextStatus atomic.Value // thinkerContextStatus
 
+	compactionBackoff compactionBackoff
+	// previousContext is the summary block shown after the system prompt.
+	previousContext string
+	// inferenceRetryAt is when a turn whose model call failed is tried again;
+	// inferenceFailures counts the failed turns in a row. Owned by the loop.
+	inferenceRetryAt  time.Time
+	inferenceFailures int
+	// treePaused says a pause of this thinker also paused its workers, so
+	// waking it wakes them too.
+	treePaused atomic.Bool
+	// heldEvents arrived while the thread was paused and did not end the
+	// pause. The next turn reads them. Owned by the loop.
+	heldEvents []Event
+
 	// roster carries [ACTIVE THREADS] state across turns: whether the last
 	// turn digested (for hysteresis) and which child ids were present (for
 	// the delta). Owned by the thinking loop, like the message slice.
@@ -1093,16 +1108,7 @@ func (t *Thinker) applyInlineToolTurnDisposition(calls []toolCall, results []Too
 	}
 	var fingerprints []string
 	for _, result := range results {
-		disposition := ToolTurnContinue
-		if t.registry != nil {
-			if def := t.registry.Get(result.ToolName); def != nil && def.TurnDisposition != "" {
-				disposition = def.TurnDisposition
-			}
-		} else if result.ToolName == "pace" {
-			disposition = ToolTurnYield
-		} else if result.ToolName == "done" {
-			disposition = ToolTurnTerminate
-		}
+		disposition := t.toolTurnDisposition(result.ToolName)
 		if !result.IsError && disposition != ToolTurnContinue {
 			continue
 		}
@@ -1187,6 +1193,7 @@ type thinkerRuntimeStatus struct {
 	LLMActive           bool
 	Sleep               time.Duration
 	NextWakeAt          time.Time
+	RetryAt             time.Time
 	PaceDurable         bool
 	WaitForEvents       bool
 	ProviderModels      map[ModelTier]string
@@ -1255,6 +1262,7 @@ func (t *Thinker) publishRuntimeStatus() {
 		LLMActive:           t.llmActive.Load(),
 		Sleep:               t.agentSleep,
 		NextWakeAt:          t.nextWakeAt,
+		RetryAt:             t.inferenceRetryAt,
 		PaceDurable:         t.paceDurable,
 		WaitForEvents:       t.waitForEvents,
 		ProviderModels:      providerModels,
@@ -1440,15 +1448,13 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 
 	// Load conversation history from persistent session
 	restoredToolResultBudget, _ := t.historicalToolResultBudgets()
+	if err := t.session.answerInterruptedCalls(); err != nil {
+		logMsg("SESSION", fmt.Sprintf("[main] check interrupted calls: %v", err))
+	}
 	if saved, summaries := t.session.LoadTail(defaultLoadTail, restoredToolResultBudget); len(saved) > 0 {
-		// Prepend compacted summaries as context in system prompt
-		if len(summaries) > 0 {
-			contextBlock := "\n\n[PREVIOUS CONTEXT]\n"
-			for _, s := range summaries {
-				contextBlock += s + "\n"
-			}
-			t.messages[0].Content += contextBlock
-		}
+		// Compacted summaries are shown at the end of the system prompt.
+		t.setPreviousContext(summaries)
+		t.setSystemPrompt(t.messages[0].Content)
 		// Append saved messages after system prompt
 		t.messages = append(t.messages, saved...)
 		t.markLoadedToolResultsHistorical(saved)
@@ -1747,7 +1753,7 @@ func (t *Thinker) restoreFromExecutionCheckpoint(cp *executionCheckpoint) error 
 		t.messages = []Message{{Role: "system", Content: ""}}
 	}
 	if t.rebuildPrompt != nil {
-		t.messages[0] = Message{Role: "system", Content: t.rebuildPrompt("")}
+		t.setSystemPrompt(t.rebuildPrompt(""))
 	}
 	for i := range t.messages {
 		if len(t.messages[i].ToolResults) > 0 {
@@ -2292,7 +2298,7 @@ func mainToolHandler(t *Thinker) ToolHandler {
 							addResult(fmt.Sprintf("error: persist directive: %v", err))
 						} else {
 							t.directive = d
-							t.messages[0] = Message{Role: "system", Content: buildMainPrompt(d, t.registry, nil, t.pool, t.directory)}
+							t.setSystemPrompt(buildMainPrompt(d, t.registry, nil, t.pool, t.directory))
 							t.resetPromptCache("directive_evolved")
 							t.logAPI(APIEvent{Type: "evolved", ThreadID: "main", Message: d})
 							if t.telemetry != nil {
@@ -2469,6 +2475,13 @@ func mainToolHandler(t *Thinker) ToolHandler {
 // Legacy empty deadlines without an explicit event-only decision are repaired.
 func (t *Thinker) waitForRestoredWake() bool {
 	t.resumeWakeAt = time.Time{}
+	if t.turnUnfinished() {
+		// The thread stopped before answering what is at the end of its
+		// history. The timer it had set says nothing about that work.
+		logMsg("RUN", fmt.Sprintf("[%s] resuming the turn that was interrupted", t.threadID))
+		t.wakeReason = "resume"
+		return true
+	}
 	if t.nextWakeAt.IsZero() && !t.paceDurable {
 		t.wakeReason = "startup"
 		return true
@@ -2610,8 +2623,7 @@ func (t *Thinker) Run() {
 			case <-t.mutationWake:
 				t.applyRuntimeMutations()
 			case <-t.sub.Wake:
-				t.paused = false
-				logMsg("RUN", fmt.Sprintf("[%s] unpaused by inbox event", t.threadID))
+				t.wakePausedByEvent()
 			}
 		} else {
 			select {
@@ -2626,8 +2638,7 @@ func (t *Thinker) Run() {
 					case <-t.mutationWake:
 						t.applyRuntimeMutations()
 					case <-t.sub.Wake:
-						t.paused = false
-						logMsg("RUN", fmt.Sprintf("[%s] unpaused by inbox event", t.threadID))
+						t.wakePausedByEvent()
 					case <-t.quit:
 						return
 					}
@@ -2661,8 +2672,16 @@ func (t *Thinker) Run() {
 			return
 		}
 
-		// Drain events from bus, optionally filter/route
-		drained := t.drainEvents()
+		// --- A turn ends when its tool calls have returned ---
+		// The previous response may have dispatched several tool calls.
+		// The model is not called again until all of them have a result,
+		// so it sees the whole batch once. Each call is bounded by its own
+		// timeout, and pendingToolWaitLimit is only a backstop behind that.
+		//
+		// A message from the operator ends the wait early. Only then, or at
+		// the backstop, are the calls still running given a placeholder, so
+		// every tool_use stays paired.
+		drained := t.gatherTurnInput(pendingToolWaitLimit)
 		for _, event := range drained {
 			if event.instruction() != "" {
 				t.resetMCPFailures()
@@ -2683,7 +2702,10 @@ func (t *Thinker) Run() {
 		var eventIDs []string
 		var executionIDs []string
 		for _, de := range drained {
-			consumed = append(consumed, de.Text)
+			// A silent result or a placeholder carries no event text.
+			if de.Text != "" || de.ToolResult == nil {
+				consumed = append(consumed, de.Text)
+			}
 			if text := de.instruction(); text != "" {
 				instructions = append(instructions, text)
 			}
@@ -2697,34 +2719,6 @@ func (t *Thinker) Run() {
 			}
 		}
 		t.addEventExecutions(executionIDs)
-		if silentResults := t.drainSilentToolResults(); len(silentResults) > 0 {
-			toolResults = append(toolResults, silentResults...)
-			logMsg("RUN", fmt.Sprintf("[%s] drained %d silent tool results", t.threadID, len(silentResults)))
-		}
-
-		// --- A turn ends when its tool calls have returned ---
-		// The previous response may have dispatched several tool calls.
-		// The model is not called again until all of them have a result,
-		// so it sees the whole batch once. Each call is bounded by its own
-		// timeout, and pendingToolWaitLimit is only a backstop behind that.
-		//
-		// The wait used to stop after three seconds. Calls still running
-		// were then answered with a placeholder and their real results
-		// arrived later as text, each one waking the thread for another
-		// model call just to read it.
-		//
-		// A message from the operator still ends the wait at once. Only
-		// then are the calls still running given a placeholder
-		// (injectPlaceholdersForPending), so every tool_use stays paired.
-		t.waitForPendingTools(&toolResults, &consumed, &mediaParts, pendingToolWaitLimit, &eventIDs, &executionIDs, &instructions)
-		t.addEventExecutions(executionIDs)
-		if t.pendingToolCount() > 0 {
-			injectedBefore := len(toolResults)
-			t.injectPlaceholdersForPending(&toolResults)
-			if injected := len(toolResults) - injectedBefore; injected > 0 {
-				logMsg("RUN", fmt.Sprintf("[%s] injected %d in-progress placeholders for tools still running", t.threadID, injected))
-			}
-		}
 		t.sweepStalePlaceholders()
 
 		if !t.executionGate(ExecutionPhaseInputReady, ExecutionGate{Summary: fmt.Sprintf("Input ready: %d events, %d tool results", len(consumed), len(toolResults))}) {
@@ -2881,6 +2875,12 @@ func (t *Thinker) Run() {
 			continue
 		}
 
+		if t.paused {
+			// Paused while its tools were finishing. Their results are saved;
+			// the model reads them when the thread resumes.
+			continue
+		}
+
 		t.sanitizeConversationMessages()
 
 		// Automatic recall starts a new retrieval cycle only when the thread's
@@ -3033,16 +3033,12 @@ func (t *Thinker) Run() {
 			if t.work != nil {
 				_ = t.publishThreadWork(workAtRequest, "The backend request failed: "+err.Error(), "failed", nil)
 			}
-			// Stay available for updated configuration or a new instruction.
-			select {
-			case <-t.quit:
+			if !t.waitToRetryInference(time.Now()) {
 				return
-			case <-t.mutationWake:
-				t.applyRuntimeMutations()
-			case <-t.sub.Wake:
 			}
 			continue
 		}
+		t.inferenceRecovered()
 		t.markToolResultsConsumed(requestMessages)
 		var llmSummary string
 		if len(chatResp.ToolCalls) > 0 {
@@ -3503,7 +3499,7 @@ func (t *Thinker) Run() {
 				case <-t.mutationWake:
 					t.applyRuntimeMutations()
 				case <-t.sub.Wake:
-					t.paused = false
+					t.wakePausedByEvent()
 					t.wakeReason = "event"
 					logMsg("RUN", fmt.Sprintf("[%s] resumed by event", t.threadID))
 				case <-t.quit:
@@ -4080,6 +4076,7 @@ type drainedEvent struct {
 	Work         *ThreadWork
 	ID           string
 	Notice       bool
+	Interrupts   bool // from the operator: ends the wait for running tools
 	Text         string
 	Parts        []ContentPart
 	ToolResult   *ToolResult
@@ -4107,13 +4104,15 @@ func (t *Thinker) drainEventTexts() []string {
 
 func (t *Thinker) drainEvents() []drainedEvent {
 	var items []drainedEvent
-	for _, ev := range t.sub.DrainTargeted() {
+	queued := append(t.heldEvents, t.sub.DrainTargeted()...)
+	t.heldEvents = nil
+	for _, ev := range queued {
 		if ev.ToolGeneration != nil && *ev.ToolGeneration != t.toolGeneration.Load() {
 			continue
 		}
 		if ev.Type == EventInbox {
 			t.work.observe(ev.Work)
-			items = append(items, drainedEvent{Work: cloneThreadWork(ev.Work), ID: ev.ID, Notice: ev.Notice, Text: ev.Text, Parts: ev.Parts, ToolResult: ev.ToolResult, ExecutionIDs: append([]string(nil), ev.ExecutionIDs...)})
+			items = append(items, drainedEvent{Work: cloneThreadWork(ev.Work), ID: ev.ID, Interrupts: isUrgentPendingToolInterruption(ev), Notice: ev.Notice, Text: ev.Text, Parts: ev.Parts, ToolResult: ev.ToolResult, ExecutionIDs: append([]string(nil), ev.ExecutionIDs...)})
 		}
 	}
 	return items
@@ -4153,166 +4152,11 @@ func (t *Thinker) drainSilentToolResults() []ToolResult {
 	return out
 }
 
-// waitForPendingTools implements the iteration-boundary barrier that
-// prevents the parallel-tool-call retry bug. Scenario:
-//
-//  1. LLM fires N parallel tool calls in one assistant message.
-//  2. Goroutine A finishes fast, publishes its ToolResult.
-//  3. The publish wakes sub.Wake → iter N+1 starts immediately.
-//  4. drainEvents is non-blocking → captures only A's result.
-//  5. Goroutines B, C, D are still running upstream at this instant.
-//  6. iter N+1's think() sends a half-finished context to the LLM.
-//  7. LLM rationalises "B/C/D missing results" as "retry B/C/D."
-//
-// This barrier inserts a bounded wait before think() runs: if any tool
-// from the previous iteration is still in pendingTools, drain the bus
-// repeatedly (absorbing events as they arrive) until either pendingTools
-// is empty or the deadline fires. Any extracted events are appended to
-// the caller's slices so they end up in t.messages as usual.
-//
-// Bounded to keep genuine long-running tools from freezing the main
-// loop. When the deadline fires and some tools are still pending, the
-// caller is expected to inject placeholder tool_results for them (see
-// injectPlaceholdersForPending).
-// pendingToolWaitLimit bounds how long a turn waits for its tool calls. Every
-// call already ends at its own timeout (toolCallTimeout, at most
-// maxConnectorCallTimeout); this is the backstop for a call that never
-// reports. A variable so tests can shorten it.
-var pendingToolWaitLimit = maxConnectorCallTimeout + 30*time.Second
-
-func (t *Thinker) waitForPendingTools(
-	toolResults *[]ToolResult,
-	consumed *[]string,
-	mediaParts *[]ContentPart,
-	deadline time.Duration,
-	eventIDs ...*[]string,
-) {
-	if t.pendingToolCount() == 0 {
-		return
-	}
-	start := time.Now()
-	urgentInterruption := false
-
-	deadlineCh := time.After(deadline)
-	for {
-		// Drain whatever's in the bus right now.
-		for _, ev := range t.sub.DrainTargeted() {
-			if ev.ToolGeneration != nil && *ev.ToolGeneration != t.toolGeneration.Load() {
-				continue
-			}
-			if ev.Type == EventInbox {
-				t.work.observe(ev.Work)
-				if ev.ID != "" && len(eventIDs) > 0 && eventIDs[0] != nil {
-					*eventIDs[0] = append(*eventIDs[0], ev.ID)
-				}
-				if len(eventIDs) > 1 && eventIDs[1] != nil {
-					*eventIDs[1] = append(*eventIDs[1], ev.ExecutionIDs...)
-				}
-				if ev.ToolResult != nil {
-					*toolResults = append(*toolResults, *ev.ToolResult)
-				}
-				if ev.Text != "" {
-					*consumed = append(*consumed, ev.Text)
-					if isUrgentPendingToolInterruption(ev) {
-						urgentInterruption = true
-					}
-					if len(eventIDs) > 2 && eventIDs[2] != nil && ev.ToolResult == nil && !ev.Notice && strings.TrimSpace(ev.Text) != "" {
-						*eventIDs[2] = append(*eventIDs[2], ev.Text)
-					}
-				}
-				if len(ev.Parts) > 0 {
-					*mediaParts = append(*mediaParts, ev.Parts...)
-				}
-			}
-		}
-		if silentResults := t.drainSilentToolResults(); len(silentResults) > 0 {
-			*toolResults = append(*toolResults, silentResults...)
-			logMsg("RUN", fmt.Sprintf("[%s] drained %d silent tool results while waiting for pending tools", t.threadID, len(silentResults)))
-		}
-		// Routine workflow notifications and late-result text must not bypass
-		// the pending-tool barrier: a fast tool can publish its structured
-		// result milliseconds after that text. Preserve the historical
-		// immediate wake behavior for explicit user/control interruptions.
-		if urgentInterruption && len(*consumed) > 0 && len(*toolResults) == 0 {
-			return
-		}
-		if t.pendingToolCount() == 0 {
-			logMsg("RUN", fmt.Sprintf("[%s] pending tools drained in %s", t.threadID, time.Since(start)))
-			return
-		}
-		select {
-		case <-deadlineCh:
-			logMsg("RUN", fmt.Sprintf("[%s] pending tool wait deadline (%s) — %d still in-flight, injecting placeholders", t.threadID, deadline, t.pendingToolCount()))
-			return
-		case <-t.mutationWake:
-			return
-		case <-t.sub.Wake:
-			continue
-		case <-t.toolCompleted:
-			continue
-		case <-t.quit:
-			return
-		}
-	}
-}
-
-func isUrgentPendingToolInterruption(ev Event) bool {
-	if strings.TrimSpace(ev.Text) == "" || ev.Notice || ev.ToolResult != nil {
-		return false
-	}
-	// Empty From is retained for API/backwards-compatible events and tests.
-	// Named integration/app sources are advisory unless they explicitly use
-	// one of the operator-facing sources below.
-	switch strings.ToLower(strings.TrimSpace(ev.From)) {
-	case "", "api", "user", "operator", "tui", "console", "conversation":
-		return true
-	default:
-		return false
-	}
-}
-
-// injectPlaceholdersForPending synthesises a "⏳ in progress" ToolResult
-// for every tool id still in pendingTools at the iteration boundary. This
-// keeps each tool_use paired with a tool_result for API legality AND
-// tells the model explicitly not to retry. When the real result later
-// arrives from the goroutine, tools.go routes it through a distinct
-// "late-result" text message (see late-result routing below) instead of
-// appending a second ToolResult for the same id.
-func (t *Thinker) injectPlaceholdersForPending(toolResults *[]ToolResult) {
-	t.toolLifecycleMu.Lock()
-	defer t.toolLifecycleMu.Unlock()
-	t.pendingTools.Range(func(k, v any) bool {
-		id, ok := k.(string)
-		if !ok || id == "" {
-			return true
-		}
-		// Skip ids that already have a placeholder from an earlier
-		// iteration — those are still in-flight, their placeholder is
-		// already in the assistant/user message pair in history.
-		if _, existed := t.placeholdersSent.Load(id); existed {
-			return true
-		}
-		toolName, _ := v.(string)
-		*toolResults = append(*toolResults, ToolResult{
-			CallID:   id,
-			ToolName: toolName,
-			Content:  "⏳ In progress — this tool is still running from an earlier iteration. A [late-result] message will be delivered as soon as it completes. DO NOT call this tool again with the same arguments.",
-		})
-		t.placeholdersSent.Store(id, placeholderInfo{
-			iteration:    t.iteration,
-			toolName:     toolName,
-			dispatchedAt: time.Now(),
-		})
-		return true
-	})
-}
-
 // sweepStalePlaceholders emits a synthetic timeout late-result for any
 // placeholder whose real goroutine never completed. Runs once per
-// iteration; the default thresholds (5 minutes wall-clock or 20
-// iterations) match the worst-case retry/backoff envelope of upstream
-// MCP calls. Prevents placeholdersSent from growing unbounded when a
-// tool genuinely hangs.
+// iteration. Every call ends at its own timeout, so one still missing after
+// pendingToolWaitLimit is lost; before that it may simply be running. Prevents
+// placeholdersSent from growing unbounded when a tool genuinely hangs.
 func (t *Thinker) sweepStalePlaceholders() {
 	t.toolLifecycleMu.Lock()
 	defer t.toolLifecycleMu.Unlock()
@@ -4327,7 +4171,7 @@ func (t *Thinker) sweepStalePlaceholders() {
 		if _, pending := t.pendingTools.Load(id); !pending {
 			return true
 		}
-		if now.Sub(info.dispatchedAt) > 5*time.Minute || t.iteration-info.iteration > 20 {
+		if now.Sub(info.dispatchedAt) > pendingToolWaitLimit {
 			stale = append(stale, id)
 			t.bus.Publish(Event{Type: EventInbox, To: t.threadID, Notice: true, Text: fmt.Sprintf("[late-result] Tool %s (call id=%s, dispatched iter %d) timed out after %s — no result ever arrived. Treat as failure.",
 				info.toolName, id, info.iteration, now.Sub(info.dispatchedAt).Round(time.Second))})
@@ -4351,6 +4195,10 @@ func (t *Thinker) logAPI(ev APIEvent) {
 		ev.ThreadID = t.threadID
 	}
 	t.apiMu.Lock()
+	ev.seq = 1
+	if n := len(*t.apiLog); n > 0 {
+		ev.seq = (*t.apiLog)[n-1].seq + 1
+	}
 	*t.apiLog = append(*t.apiLog, ev)
 	if len(*t.apiLog) > 1000 {
 		*t.apiLog = (*t.apiLog)[len(*t.apiLog)-500:]
@@ -4362,15 +4210,21 @@ func (t *Thinker) logAPI(ev APIEvent) {
 	}
 }
 
+// APIEvents returns the events after a cursor, and the cursor for the next
+// call. The cursor counts events ever logged, so it survives the log's trim.
 func (t *Thinker) APIEvents(since int) ([]APIEvent, int) {
 	t.apiMu.RLock()
 	defer t.apiMu.RUnlock()
-	if since >= len(*t.apiLog) {
-		return nil, len(*t.apiLog)
+	log := *t.apiLog
+	if len(log) == 0 {
+		return nil, 0
 	}
-	events := make([]APIEvent, len(*t.apiLog)-since)
-	copy(events, (*t.apiLog)[since:])
-	return events, len(*t.apiLog)
+	last := log[len(log)-1].seq
+	if since >= last {
+		return nil, last
+	}
+	first := sort.Search(len(log), func(i int) bool { return log[i].seq > since })
+	return append([]APIEvent(nil), log[first:]...), last
 }
 
 func (t *Thinker) ReloadDirective() {
@@ -4399,7 +4253,7 @@ func (t *Thinker) refreshRuntimePrompt(reason string, toolsChanged bool) bool {
 	if len(t.messages) > 0 {
 		oldPrompt = t.messages[0].Content
 	}
-	if directive == t.directive && prompt == oldPrompt && !toolsChanged {
+	if directive == t.directive && prompt+t.previousContext == oldPrompt && !toolsChanged {
 		return false
 	}
 	if directive != t.directive {
@@ -4409,12 +4263,7 @@ func (t *Thinker) refreshRuntimePrompt(reason string, toolsChanged bool) bool {
 		}
 	}
 	t.directive = directive
-	system := Message{Role: "system", Content: prompt}
-	if len(t.messages) == 0 {
-		t.messages = []Message{system}
-	} else {
-		t.messages[0] = system
-	}
+	t.setSystemPrompt(prompt)
 	t.resetPromptCache(reason)
 	t.publishContextStatus()
 	return true
@@ -4440,7 +4289,12 @@ func (t *Thinker) InjectWithParts(text string, parts []ContentPart) {
 }
 
 func (t *Thinker) TogglePause() {
-	_ = t.mutateRuntime(func() error { t.paused = !t.paused; t.publishRuntimeStatus(); return nil })
+	_ = t.mutateRuntime(func() error {
+		t.paused = !t.paused
+		t.treePaused.Store(t.paused)
+		t.publishRuntimeStatus()
+		return nil
+	})
 	if t.threads != nil {
 		t.threads.PauseAll(t.status().Paused)
 	}
@@ -4509,6 +4363,7 @@ func (t *Thinker) summarizePersistentSession(text string) (string, error) {
 
 func (t *Thinker) compactForContextPressure(reason string, usage TokenUsage, emptyStreak int) bool {
 	beforeMsgs := len(t.messages)
+	liveBefore := liveMessageCount(t.messages)
 	beforeChars := contextChars(t.messages)
 	beforeTokensEst := estimatedContextTokens(t.messages)
 	modelID := t.modelID()
@@ -4577,17 +4432,12 @@ func (t *Thinker) compactForContextPressure(reason string, usage TokenUsage, emp
 		}
 	}
 
-	if t.session != nil {
-		preCompactCount := t.session.Count()
-		t.session.ForceCompact(contextPressureKeepRecent, func(text string) string {
-			if summary != "" {
-				return summary
-			}
-			if len(text) > toolResultContextPreviewChars {
-				text = text[:toolResultContextPreviewChars]
-			}
-			return fmt.Sprintf("Context-pressure compaction (%s). Summary of %d earlier messages: %s", reason, preCompactCount, text)
-		})
+	// Only a real summary may replace journal entries. After an emergency trim
+	// the journal still holds what the live conversation dropped.
+	if t.session != nil && semanticUsed {
+		if err := t.session.replaceLivePrefix(summary, liveBefore, retainedCount); err != nil {
+			logMsg("SESSION", fmt.Sprintf("[%s] save the context summary: %v", t.threadID, err))
+		}
 	}
 
 	afterChars := contextChars(t.messages)

@@ -932,7 +932,7 @@ func excerptForCompaction(text string, maxChars int) string {
 	}
 	head := maxChars * 2 / 3
 	tail := maxChars - head
-	return strings.TrimSpace(text[:head]) +
+	return strings.TrimSpace(validToolResultPrefix(text, head)) +
 		fmt.Sprintf("\n\n[... omitted %d bytes from compaction input ...]\n\n", len(text)-maxChars) +
-		strings.TrimSpace(text[len(text)-tail:])
+		strings.TrimSpace(validToolResultSuffix(text, tail))
 }

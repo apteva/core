@@ -266,16 +266,16 @@ func TestSessionLoadTailFiltersLegacyDynamicMessages(t *testing.T) {
 		t.Fatalf("combined legacy message not cleaned: %q", messages[0].Content)
 	}
 
-	combined, _, recent := buildCompactionParts([]SessionEntry{
+	combined, _, covered := buildCompactionInput(sanitizeLegacyDynamicEntries([]SessionEntry{
 		{Role: "user", Content: "[memories — surfaced because they may be relevant]\n- duplicate capability"},
 		{Role: "user", Content: "real task"},
 		{Role: "assistant", Content: "done"},
-	}, 1)
+	}), 1)
 	if strings.Contains(combined, "duplicate capability") || strings.Contains(combined, "[memories") {
 		t.Fatalf("compaction input retained synthetic memory: %q", combined)
 	}
-	if len(recent) != 1 || recent[0].Content != "done" {
-		t.Fatalf("unexpected recent entries: %+v", recent)
+	if covered != 1 {
+		t.Fatalf("covered = %d, want only the entry before the recent one", covered)
 	}
 }
 

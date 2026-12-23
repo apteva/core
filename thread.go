@@ -912,14 +912,14 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 
 	// Load conversation history from persistent session (for respawned threads)
 	restoredToolResultBudget, _ := thinker.historicalToolResultBudgets()
-	if saved, summaries := thinker.session.LoadTail(defaultLoadTail, restoredToolResultBudget); len(saved) > 0 {
-		if len(summaries) > 0 {
-			contextBlock := "\n\n[PREVIOUS CONTEXT]\n"
-			for _, s := range summaries {
-				contextBlock += s + "\n"
-			}
-			thinker.messages[0].Content += contextBlock
+	if !opts.Realtime {
+		if err := thinker.session.answerInterruptedCalls(); err != nil {
+			logMsg("SESSION", fmt.Sprintf("[%s] check interrupted calls: %v", id, err))
 		}
+	}
+	if saved, summaries := thinker.session.LoadTail(defaultLoadTail, restoredToolResultBudget); len(saved) > 0 {
+		thinker.setPreviousContext(summaries)
+		thinker.setSystemPrompt(thinker.messages[0].Content)
 		thinker.messages = append(thinker.messages, saved...)
 		thinker.keptToolImages.restore(thinker.session.RetiredChatImages())
 		if thinker.work != nil {
@@ -1678,7 +1678,7 @@ func threadToolHandler(thread *Thread, tm *ThreadManager) ToolHandler {
 							tm.mu.Unlock()
 							t.directive = d
 							if t.rebuildPrompt != nil {
-								t.messages[0] = Message{Role: "system", Content: t.rebuildPrompt("")}
+								t.setSystemPrompt(t.rebuildPrompt(""))
 							}
 							if thread.Realtime != nil {
 								thread.Realtime.transcriptMu.Unlock()
@@ -1997,7 +1997,7 @@ func (tm *ThreadManager) List() []ThreadInfo {
 			Running:             true,
 			Iteration:           status.Iteration,
 			Rate:                status.Rate,
-			NextWakeAt:          status.NextWakeAt,
+			NextWakeAt:          status.nextActivityAt(),
 			Model:               status.Model,
 			Reasoning:           status.Reasoning,
 			Provider:            providerName,
@@ -2605,7 +2605,7 @@ func (tm *ThreadManager) updateWithOptsNow(id, name, directive string, tools []s
 		thread.Thinker.loadToolDirectory()
 	}
 	if thread.Thinker.rebuildPrompt != nil && len(thread.Thinker.messages) > 0 {
-		thread.Thinker.messages[0] = Message{Role: "system", Content: thread.Thinker.rebuildPrompt("")}
+		thread.Thinker.setSystemPrompt(thread.Thinker.rebuildPrompt(""))
 	}
 	thread.Thinker.publishContextStatus()
 	if realtime != nil {
@@ -2697,7 +2697,7 @@ func (tm *ThreadManager) renameNow(oldID, newID string) error {
 			thread.Realtime.opts.SafetyIdentifier = realtimeSafetyIdentifier(newID)
 		}
 		if thread.Thinker.rebuildPrompt != nil && len(thread.Thinker.messages) > 0 {
-			thread.Thinker.messages[0] = Message{Role: "system", Content: thread.Thinker.rebuildPrompt("")}
+			thread.Thinker.setSystemPrompt(thread.Thinker.rebuildPrompt(""))
 		}
 		thread.Thinker.publishRuntimeStatus()
 		thread.Thinker.publishContextStatus()
@@ -2735,7 +2735,7 @@ func (tm *ThreadManager) renameNow(oldID, newID string) error {
 					_ = thread.Thinker.session.Rename(oldID)
 				}
 				if thread.Thinker.rebuildPrompt != nil && len(thread.Thinker.messages) > 0 {
-					thread.Thinker.messages[0] = Message{Role: "system", Content: thread.Thinker.rebuildPrompt("")}
+					thread.Thinker.setSystemPrompt(thread.Thinker.rebuildPrompt(""))
 				}
 			}
 			tm.threads[oldID] = thread
@@ -2761,16 +2761,28 @@ func (tm *ThreadManager) renameNow(oldID, newID string) error {
 	return nil
 }
 
-// PauseAll pauses or resumes all child threads.
+// PauseAll pauses or resumes every thread below this manager, at any depth.
 func (tm *ThreadManager) PauseAll(paused bool) {
 	tm.mu.RLock()
 	all := make([]*Thinker, 0, len(tm.threads))
+	var children []*ThreadManager
 	for _, thread := range tm.threads {
 		all = append(all, thread.Thinker)
+		if thread.Children != nil {
+			children = append(children, thread.Children)
+		}
 	}
 	tm.mu.RUnlock()
 	for _, t := range all {
-		_ = t.mutateRuntime(func() error { t.paused = paused; t.publishRuntimeStatus(); return nil })
+		_ = t.mutateRuntime(func() error {
+			t.paused = paused
+			t.treePaused.Store(paused)
+			t.publishRuntimeStatus()
+			return nil
+		})
+	}
+	for _, child := range children {
+		child.PauseAll(paused)
 	}
 }
 

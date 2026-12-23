@@ -322,7 +322,7 @@ func TestRecoveryPreservesStructuredStateBesideLargePayloads(t *testing.T) {
 	if err := session.AppendMessage(Message{Role: "user", Content: "prior state"}, 1, TokenUsage{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.checkpointRecoveredContext(next); err != nil {
+	if _, err := session.checkpointRecoveredContext(next, 1000); err != nil {
 		t.Fatal(err)
 	}
 	loaded, _ := session.LoadTail(50)

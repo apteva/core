@@ -124,7 +124,7 @@ func TestHistorySearchRecoversExactArchivedResultAfterCompaction(t *testing.T) {
 	if err := session.AppendMessage(Message{Role: "user", ToolResults: []ToolResult{archived}}, 0, TokenUsage{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.checkpointRecoveredContext([]Message{{Role: "system", Content: "summary"}}); err != nil {
+	if _, err := session.checkpointRecoveredContext([]Message{{Role: "system", Content: "summary"}}, 1000); err != nil {
 		t.Fatal(err)
 	}
 	h = newMemoryHistory(memory, h.config) // restart drops no archive references
