@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/gobwas/ws"
-	"github.com/gobwas/ws/wsutil"
 )
 
 // Live is a second wire protocol of the existing OpenAI API integration.
@@ -246,7 +245,7 @@ func (s *openaiLiveSession) readLiveLoop() {
 			}
 		} else {
 			readStarted := time.Now()
-			data, op, err = wsutil.ReadServerData(s.conn)
+			data, op, err = readRealtimeServerData(s.conn, s.enqueueFrame)
 			s.readStartedAt, s.readReturnedAt = readStarted, time.Now()
 		}
 		if err != nil {

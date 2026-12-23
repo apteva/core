@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/gobwas/ws"
-	"github.com/gobwas/ws/wsutil"
 )
 
 type phonicSession struct {
@@ -62,7 +61,7 @@ type phonicEvent struct {
 
 func (s *phonicSession) readPhonic() {
 	for {
-		data, op, err := wsutil.ReadServerData(s.conn)
+		data, op, err := readRealtimeServerData(s.conn, s.enqueueFrame)
 		if err != nil {
 			select {
 			case <-s.done:

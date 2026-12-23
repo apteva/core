@@ -337,7 +337,7 @@ func buildSessionUpdate(opts RealtimeSessionOpts, defaultVoice string) ([]byte, 
 func (s *openaiRealtimeSession) readLoop() {
 	for {
 		readStarted := time.Now()
-		data, op, err := wsutil.ReadServerData(s.conn)
+		data, op, err := readRealtimeServerData(s.conn, s.enqueueFrame)
 		s.readStartedAt, s.readReturnedAt = readStarted, time.Now()
 		if err != nil {
 			select {
