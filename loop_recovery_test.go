@@ -109,7 +109,7 @@ func TestThreadRecoversByItselfAfterProviderOutage(t *testing.T) {
 func TestInferenceRetryDelayGrowsToItsLimit(t *testing.T) {
 	want := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute, 30 * time.Minute}
 	for i, delay := range want {
-		if got := inferenceRetryDelay(i + 1); got != delay {
+		if got := inferenceRetryDelay(nil, i+1); got != delay {
 			t.Fatalf("delay after %d failures = %s, want %s", i+1, got, delay)
 		}
 	}
@@ -509,5 +509,23 @@ func TestAPIEventCursorSurvivesTheLogTrim(t *testing.T) {
 	events, next := th.APIEvents(cursor)
 	if len(events) != 110 || events[0].Message != "990" || next != 1100 {
 		t.Fatalf("events=%d first=%+v next=%d", len(events), events[0], next)
+	}
+}
+
+func TestUnusableAnswersAreRetriedRarely(t *testing.T) {
+	outage := errors.New("provider error 503")
+	refused := fmt.Errorf("primary: %w", &responseBlockedError{Provider: "p", Reason: "refusal"})
+	for _, c := range []struct {
+		err      error
+		failures int
+		want     time.Duration
+	}{
+		{outage, 1, time.Minute}, {outage, 3, 4 * time.Minute}, {outage, 50, 30 * time.Minute},
+		{refused, 1, 30 * time.Minute}, {refused, 2, time.Hour}, {refused, 50, 24 * time.Hour},
+		{&outputTruncatedError{Provider: "p"}, 1, 30 * time.Minute},
+	} {
+		if got := inferenceRetryDelay(c.err, c.failures); got != c.want {
+			t.Errorf("%v after %d failures: %s, want %s", c.err, c.failures, got, c.want)
+		}
 	}
 }

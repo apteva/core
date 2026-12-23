@@ -3038,7 +3038,7 @@ func (t *Thinker) Run() {
 			if t.work != nil {
 				_ = t.publishThreadWork(workAtRequest, "The backend request failed: "+err.Error(), "failed", nil)
 			}
-			if !t.waitToRetryInference(time.Now()) {
+			if !t.waitToRetryInference(err, time.Now()) {
 				return
 			}
 			continue

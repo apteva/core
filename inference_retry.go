@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"time"
 )
@@ -8,14 +9,25 @@ import (
 const (
 	inferenceRetryFirst = time.Minute
 	inferenceRetryMax   = 30 * time.Minute
+	// A refused or unfinished answer is billed, and the same request will
+	// probably end the same way.
+	unusableAnswerRetryFirst = 30 * time.Minute
+	unusableAnswerRetryMax   = 24 * time.Hour
 )
 
-func inferenceRetryDelay(failures int) time.Duration {
-	delay := inferenceRetryFirst
-	for i := 1; i < failures && delay < inferenceRetryMax; i++ {
+// inferenceRetryDelay is the wait after the given number of failed turns in a
+// row, the last of which failed with err.
+func inferenceRetryDelay(err error, failures int) time.Duration {
+	delay, longest := inferenceRetryFirst, inferenceRetryMax
+	var blocked *responseBlockedError
+	var cut *outputTruncatedError
+	if errors.As(err, &blocked) || errors.As(err, &cut) {
+		delay, longest = unusableAnswerRetryFirst, unusableAnswerRetryMax
+	}
+	for i := 1; i < failures && delay < longest; i++ {
 		delay *= 2
 	}
-	return min(delay, inferenceRetryMax)
+	return min(delay, longest)
 }
 
 // waitToRetryInference waits after a turn whose model call failed for good.
@@ -23,12 +35,12 @@ func inferenceRetryDelay(failures int) time.Duration {
 // itself, further and further apart, and at once on an event or a change of
 // configuration. An agent timer that comes due earlier is kept. It reports
 // false when the thread must stop.
-func (t *Thinker) waitToRetryInference(now time.Time) bool {
+func (t *Thinker) waitToRetryInference(err error, now time.Time) bool {
 	t.inferenceFailures++
 	// An assignment has already reported its failure to the parent, which
 	// decides what happens next.
 	if t.work == nil {
-		t.inferenceRetryAt = now.Add(inferenceRetryDelay(t.inferenceFailures))
+		t.inferenceRetryAt = now.Add(inferenceRetryDelay(err, t.inferenceFailures))
 		if t.nextWakeAt.After(now) && t.nextWakeAt.Before(t.inferenceRetryAt) {
 			t.inferenceRetryAt = t.nextWakeAt
 		}
