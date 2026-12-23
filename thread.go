@@ -2770,7 +2770,7 @@ func (tm *ThreadManager) PauseAll(paused bool) {
 	}
 	tm.mu.RUnlock()
 	for _, t := range all {
-		_ = t.mutateRuntime(func() error { t.paused = paused; t.publishRuntimeStatus(); return nil })
+		_ = t.mutateRuntime(func() error { t.applyPaused(paused); return nil })
 	}
 }
 

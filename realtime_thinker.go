@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,6 +59,8 @@ type RealtimeThinker struct {
 	outputSeq           uint64 // guarded by outputMu
 	inputPaused         atomic.Bool
 	callerSpeechPending atomic.Bool
+	callerSpeechAt      atomic.Int64  // last speech onset, for captions that never come
+	callerActivity      atomic.Uint64 // speech onsets, to detect a turn that moved on
 	outputPaused        atomic.Bool
 	rendererScoped      atomic.Bool
 	opening             *realtimeOpenAttempt
@@ -85,6 +88,10 @@ type RealtimeThinker struct {
 	outputMu               sync.Mutex
 	outputItemID           string
 	outputBytes            int
+	outputResponseID       string
+	outputDelivered        [2]int    // taken and played bytes at outputProgressAt
+	outputProgressAt       time.Time // last time the renderer took or played audio
+	outputFinished         bool      // the provider generated all of outputItemID
 	playedItemID           string
 	playedMS               int
 	playbackTracked        bool
@@ -100,6 +107,7 @@ type RealtimeThinker struct {
 	responseMu             sync.Mutex
 	responseActive         bool
 	responsePending        bool
+	responseRetry          realtimeResponseRetry
 	stateMu                sync.Mutex
 	state                  string
 	statePhase             string
@@ -179,7 +187,6 @@ func newRealtimeThinker(
 	turnDetection ...RealtimeTurnDetectionConfig,
 ) *RealtimeThinker {
 	thinker.realtimeMode = true
-
 	if voice == "" {
 		voice = provider.DefaultVoice()
 	}
@@ -211,6 +218,7 @@ func newRealtimeThinker(
 		transcriptTurns:     map[string]*realtimeTranscriptTurn{},
 		transcriptAnonymous: map[string]int{},
 	}
+	thinker.realtimePause = rt.applyRealtimePause
 	rt.initAudioLane()
 	rt.openResults = make(chan realtimeOpenResult)
 	rt.providerStateWake = make(chan struct{}, 1)
@@ -260,7 +268,7 @@ func startRealtimeThinker(
 	rt := newRealtimeThinker(ctx, thinker, provider, voice, audioIn, audioOut, audioControl, turnDetection...)
 	if err := rt.openSession(false); err != nil {
 		rt.cancelOpening()
-		rt.stopExecutionThread()
+		rt.discardExecutionThread()
 		rt.cancel()
 		return nil, fmt.Errorf("realtime open: %w", err)
 	}
@@ -308,6 +316,13 @@ func (rt *RealtimeThinker) replaceSession(next RealtimeSession) {
 	rt.rtSession = next
 	rt.sessionMu.Unlock()
 	if previous != nil && previous != next {
+		// Time-billed providers report usage per reply. The stretch between the
+		// last reply and this close is connection time too.
+		if metered, ok := previous.(interface{ takeSessionSeconds(time.Time) float64 }); ok {
+			if seconds := metered.takeSessionSeconds(time.Now()); seconds > 0 {
+				rt.emitUsage(RealtimeUsage{SessionSeconds: seconds}, true)
+			}
+		}
 		if rt.capabilities.CoreExecution {
 			rt.backend.delegation = ""
 			rt.backend.seen = nil
@@ -318,6 +333,7 @@ func (rt *RealtimeThinker) replaceSession(next RealtimeSession) {
 		rt.responseMu.Lock()
 		rt.responseActive = false
 		rt.responsePending = false
+		rt.responseRetry.at = time.Time{}
 		rt.responseMu.Unlock()
 		// In-flight tools keep their original session ownership until their
 		// result arrives. Recovery consumes those outcomes before reopening.
@@ -524,6 +540,8 @@ func startRealtimeThinkerWithOutput(ctx context.Context, thinker *Thinker, provi
 		rt.setInitialMessage(initialMessage[0])
 	}
 	if err := rt.openSession(false); err != nil {
+		rt.cancelOpening()
+		rt.discardExecutionThread()
 		rt.cancel()
 		return nil, fmt.Errorf("realtime open: %w", err)
 	}
@@ -666,6 +684,7 @@ func (rt *RealtimeThinker) installSession(result realtimeOpenResult) error {
 	rt.playedItemID = ""
 	rt.playedMS = 0
 	rt.playbackTracked = false
+	rt.outputResponseID, rt.outputFinished = "", false
 	rt.outputMu.Unlock()
 	rt.replaceSession(session)
 	rt.sessionCancel = a.cancel
@@ -955,6 +974,7 @@ func (rt *RealtimeThinker) requestProviderResponse(session RealtimeSession) erro
 		return nil
 	}
 	rt.responseActive = true
+	rt.responseRetry.at = time.Time{}
 	rt.responseMu.Unlock()
 	if err := session.RequestResponse(); err != nil {
 		rt.responseMu.Lock()
@@ -968,6 +988,7 @@ func (rt *RealtimeThinker) requestProviderResponse(session RealtimeSession) erro
 func (rt *RealtimeThinker) responseStarted() {
 	rt.responseMu.Lock()
 	rt.responseActive = true
+	rt.responseRetry.at = time.Time{}
 	rt.responseMu.Unlock()
 }
 
@@ -985,7 +1006,7 @@ func (rt *RealtimeThinker) responseFinished(session RealtimeSession) {
 func (rt *RealtimeThinker) responseInProgress() bool {
 	rt.responseMu.Lock()
 	defer rt.responseMu.Unlock()
-	return rt.responseActive || rt.responsePending
+	return rt.responseActive || rt.responsePending || !rt.responseRetry.at.IsZero()
 }
 
 func realtimeToolMarkupResponseKey(event RealtimeEvent) string {
@@ -1474,6 +1495,7 @@ func (rt *RealtimeThinker) interruptPlayback(reason, expectedItemID string, canc
 }
 
 func (rt *RealtimeThinker) rendererSpeechStarted() {
+	rt.noteCallerActivity()
 	rt.callerSpeechPending.Store(true)
 	rt.clearCallerInterruptedPlayback("renderer_speech_started", !rt.capabilities.ProviderInterruption, true)
 	rt.setConversationState("listening", RealtimeEvent{})
@@ -1580,6 +1602,11 @@ func (rt *RealtimeThinker) Run() {
 			}
 		}
 		session := rt.currentSession()
+		rt.retryFailedResponse(session, time.Now())
+		if at := rt.backend.heldRetryAt; !at.IsZero() && !time.Now().Before(at) {
+			rt.redeliverHeldResults()
+		}
+		session = rt.currentSession()
 		rt.recovery.Lock()
 		deadline := rt.recovery.deadline
 		rt.recovery.Unlock()
@@ -1618,6 +1645,12 @@ func (rt *RealtimeThinker) Run() {
 			if rt.opening != nil {
 				next = rt.opening.connectedAt.Add(30 * time.Second)
 			}
+		}
+		if !rt.backend.heldRetryAt.IsZero() && session != nil && (next.IsZero() || rt.backend.heldRetryAt.Before(next)) {
+			next = rt.backend.heldRetryAt
+		}
+		if responseAt := rt.responseRetryAt(); !responseAt.IsZero() && (next.IsZero() || responseAt.Before(next)) {
+			next = responseAt
 		}
 		if rt.input.pending() {
 			inputNext := time.Now().Add(100 * time.Millisecond)
@@ -1682,19 +1715,7 @@ func (rt *RealtimeThinker) Run() {
 				rt.handleBusEvent(event)
 			}
 		case paused := <-rt.pause:
-			rt.paused = paused
-			rt.inputPaused.Store(paused)
-			rt.outputPaused.Store(paused)
-			if paused {
-				rt.input.discard("paused")
-			}
-			if paused && session != nil {
-				_ = session.Interrupt()
-				if ender, ok := session.(RealtimeInputEnder); ok {
-					_ = ender.EndAudioInput()
-				}
-			}
-			rt.publishRuntimeStatus()
+			rt.applyRealtimePause(paused)
 		case <-rt.quit:
 			if timer != nil {
 				timer.Stop()
@@ -1742,7 +1763,7 @@ func (rt *RealtimeThinker) handleSessionEvent(event RealtimeEvent) {
 	case RealtimeEventDelegation:
 		rt.acceptDelegation(event)
 	case RealtimeEventSessionUsage:
-		rt.emit("realtime.usage", map[string]any{"model": rt.opts.Model, "session_seconds": event.Usage.SessionSeconds, "cost": calculateCostForRealtimeProvider(rt.provider, rt.opts.Model, event.Usage), "accounting": "delta"})
+		rt.emitUsage(event.Usage, true)
 	case RealtimeEventContextAcknowledged:
 		rt.currentTiming().contextAcknowledged(event.ClientEventID, event.ObservedAt)
 		rt.emit("realtime.context_acknowledged", map[string]any{"client_event_id": event.ClientEventID, "context_start_ms": event.TranscriptStartMS, "context_end_ms": event.TranscriptEndMS, "playback_confirmed": false})
@@ -1758,6 +1779,7 @@ func (rt *RealtimeThinker) handleSessionEvent(event RealtimeEvent) {
 		rt.emit("realtime.reconnect_planned", map[string]any{"reason": "provider_goaway", "planned": true, "time_left_ms": event.TimeLeft.Milliseconds()})
 	case RealtimeEventAudioOut:
 		if !event.audioForwarded {
+			rt.noteResponseAudio(event.ResponseID)
 			if !rt.forwardRealtimeAudio(event, generationForAudioFrame(rt)) {
 				return
 			}
@@ -1775,6 +1797,7 @@ func (rt *RealtimeThinker) handleSessionEvent(event RealtimeEvent) {
 
 	case RealtimeEventSpeechStarted:
 		rt.backend.speechPending = true
+		rt.noteCallerActivity()
 		if event.ResponseID != "" || event.ItemID != "" {
 			rt.currentTiming().finish(event.ResponseID, event.ItemID, "interrupted")
 		}
@@ -1827,8 +1850,8 @@ func (rt *RealtimeThinker) handleSessionEvent(event RealtimeEvent) {
 				rt.recovery.inputItem = event.ItemID
 			}
 			rt.recovery.Unlock()
-			if newInput && (!event.Final || !rt.pendingToolWork() && !rt.responseInProgress()) {
-				rt.newRealtimeCallerTurn()
+			if newInput {
+				rt.noteNewCallerItem(event.Final)
 			}
 		}
 		rt.trackTranscript("user", event)
@@ -1837,7 +1860,25 @@ func (rt *RealtimeThinker) handleSessionEvent(event RealtimeEvent) {
 			rt.setConversationState("thinking", event)
 		}
 
+	case RealtimeEventInputTranscriptLost:
+		// The caller did speak, so this is a new turn even without its words.
+		rt.recovery.Lock()
+		newInput := event.ItemID != "" && event.ItemID != rt.recovery.inputItem
+		if newInput {
+			rt.recovery.inputItem = event.ItemID
+		}
+		rt.recovery.Unlock()
+		if newInput {
+			rt.noteNewCallerItem(true)
+		}
+		data := map[string]any{"direction": "input", "item_id": event.ItemID, "reason": "input_transcription_failed"}
+		if event.Err != nil {
+			data["error"] = event.Err.Error()
+		}
+		rt.emit("realtime.transcript_incomplete", data)
+
 	case RealtimeEventResponseStarted:
+		rt.noteResponseBegan()
 		rt.outputMu.Lock()
 		rt.suppressOutput = false
 		rt.interruptedItem = ""
@@ -1877,6 +1918,9 @@ func (rt *RealtimeThinker) handleSessionEvent(event RealtimeEvent) {
 		// Progress speech may finish while background reasoning/tools continue.
 		// Never release response ownership, settle work, or return to listening.
 		rt.finishToolMarkupResponse(event.ResponseID)
+		if !rt.audioLane.active.Load() {
+			rt.markOutputFinished(event)
+		}
 		if rt.pendingToolWork() {
 			rt.setConversationState("working", event)
 		} else {
@@ -1885,7 +1929,14 @@ func (rt *RealtimeThinker) handleSessionEvent(event RealtimeEvent) {
 
 	case RealtimeEventResponseDone:
 		rt.advanceAnonymousTranscriptTurns()
-		rt.currentTiming().finish(event.ResponseID, "", "completed")
+		outcome := "completed"
+		if event.ResponseStatus == "failed" || event.ResponseStatus == "incomplete" {
+			outcome = event.ResponseStatus
+		}
+		rt.currentTiming().finish(event.ResponseID, "", outcome)
+		if !rt.audioLane.active.Load() {
+			rt.markOutputFinished(event)
+		}
 		rt.recovery.Lock()
 		if rt.recovery.hadInput {
 			rt.recovery.retry = realtimeRecoveryRetry{}
@@ -1895,31 +1946,21 @@ func (rt *RealtimeThinker) handleSessionEvent(event RealtimeEvent) {
 		hadToolBatch := rt.completeToolResponse(event.ResponseID)
 		rt.responseFinished(rt.currentSession())
 		rt.finishToolMarkupResponse(event.ResponseID)
+		retrying := rt.finishResponseOutcome(event, hadToolBatch)
 		pendingTools := rt.pendingToolWork()
 		if pendingTools {
 			// Standard async models can finish a spoken turn while a tool from
 			// an earlier response still runs. That does not finish Core's work.
 			rt.setConversationState("working", event)
+		} else if retrying {
+			rt.setConversationState("thinking", event)
 		} else if !hadToolBatch {
 			rt.setConversationState("listening", event)
 		}
 		if !hadToolBatch && !pendingTools && !rt.responseInProgress() {
 			rt.Thinker.settleEventExecutions("realtime_response_done")
 		}
-		cost := calculateCostForRealtimeProvider(rt.provider, rt.opts.Model, event.Usage)
-		rt.emit("realtime.usage", map[string]any{
-			"model": rt.opts.Model, "cost": cost,
-			"total_tokens":         event.Usage.TotalTokens,
-			"text_input_tokens":    event.Usage.TextInputTokens,
-			"text_cached_tokens":   event.Usage.TextCachedTokens,
-			"text_output_tokens":   event.Usage.TextOutputTokens,
-			"audio_input_tokens":   event.Usage.AudioInputTokens,
-			"audio_cached_tokens":  event.Usage.AudioCachedTokens,
-			"audio_output_tokens":  event.Usage.AudioOutputTokens,
-			"audio_input_seconds":  event.Usage.AudioInputSeconds,
-			"audio_output_seconds": event.Usage.AudioOutputSeconds,
-			"text_input_messages":  event.Usage.TextInputMessages,
-		})
+		rt.emitUsage(event.Usage, false)
 
 	case RealtimeEventError:
 		logMsg("REALTIME", fmt.Sprintf("[%s] session error: %v", rt.threadID, event.Err))
@@ -2206,17 +2247,98 @@ func (rt *RealtimeThinker) acknowledgePlaybackClear(item string) {
 // Caller interruption cancels the snapshot of existing playback, including an
 // older segment still in the player. Later speech gets a new identity and is
 // unaffected. Content checks continue to cancel only their specific item.
+//
+// Speech after a reply was heard to the end interrupts nothing: truncating or
+// cancelling then would tell the model its complete answer was cut off.
 func (rt *RealtimeThinker) clearCallerInterruptedPlayback(reason string, cancelProvider, requireAck bool) {
 	rt.outputMu.Lock()
 	current := rt.outputItemID
 	ids := rt.delivery.pendingPlaybackIDs()
+	heard := current != "" && rt.outputHeardLocked() && !slices.Contains(ids, current)
 	rt.outputMu.Unlock()
+	if heard {
+		current = ""
+		if len(ids) == 0 && !(cancelProvider && rt.responseInProgress()) {
+			return
+		}
+	}
 	for _, item := range ids {
 		if item != current {
 			rt.interruptPlayback(reason, item, false, requireAck)
 		}
 	}
+	if heard {
+		// Only a reply that has not produced audio yet is left to cancel.
+		if session := rt.currentSession(); cancelProvider && session != nil && rt.responseInProgress() {
+			if err := session.Interrupt(); err != nil {
+				rt.emit("realtime.interrupt_error", map[string]any{"reason": reason, "error": err.Error()})
+			}
+		}
+		return
+	}
 	rt.interruptPlayback(reason, current, cancelProvider, requireAck)
+}
+
+// markOutputFinished records that no more audio of the current item follows.
+func (rt *RealtimeThinker) markOutputFinished(event RealtimeEvent) {
+	rt.outputMu.Lock()
+	defer rt.outputMu.Unlock()
+	if rt.outputItemID == "" || event.ItemID != "" && event.ItemID != rt.outputItemID ||
+		event.ItemID == "" && event.ResponseID != "" && event.ResponseID != rt.outputResponseID {
+		return
+	}
+	rt.outputFinished = true
+}
+
+// Caller holds outputMu. Only renderer receipts count: without them audio may
+// still be buffered on the caller's side.
+func (rt *RealtimeThinker) outputHeardLocked() bool {
+	const receiptGranularityMS = 20 // renderers report whole frames
+	return rt.outputFinished && rt.playbackTracked && rt.playedItemID == rt.outputItemID &&
+		rt.playedMS+receiptGranularityMS >= rt.outputBytes*1000/rt.outputRate()
+}
+
+// applyRealtimePause stops or resumes the live audio path with the thread. The
+// audio lane, bridge and provider run independently of the paused flag that
+// ordinary threads wait on. Runs on the conversation loop, or before it starts.
+func (rt *RealtimeThinker) applyRealtimePause(paused bool) {
+	rt.paused = paused
+	rt.inputPaused.Store(paused)
+	rt.outputPaused.Store(paused)
+	if paused {
+		rt.input.discard("paused")
+		rt.outputMu.Lock()
+		playing := rt.outputItemID != "" || len(rt.outputPending) > 0 || len(rt.audioOut) > 0
+		rt.outputMu.Unlock()
+		if playing || rt.responseInProgress() {
+			rt.clearCallerInterruptedPlayback("paused", true, true)
+		}
+		if ender, ok := rt.currentSession().(RealtimeInputEnder); ok {
+			_ = ender.EndAudioInput()
+		}
+	}
+	rt.publishRuntimeStatus()
+}
+
+func (rt *RealtimeThinker) emitUsage(usage RealtimeUsage, delta bool) {
+	data := map[string]any{
+		"model": rt.opts.Model, "cost": calculateCostForRealtimeProvider(rt.provider, rt.opts.Model, usage),
+		"total_tokens":         usage.TotalTokens,
+		"text_input_tokens":    usage.TextInputTokens,
+		"text_cached_tokens":   usage.TextCachedTokens,
+		"text_output_tokens":   usage.TextOutputTokens,
+		"audio_input_tokens":   usage.AudioInputTokens,
+		"audio_cached_tokens":  usage.AudioCachedTokens,
+		"audio_output_tokens":  usage.AudioOutputTokens,
+		"audio_input_seconds":  usage.AudioInputSeconds,
+		"audio_output_seconds": usage.AudioOutputSeconds,
+		"text_input_messages":  usage.TextInputMessages,
+		"session_seconds":      usage.SessionSeconds,
+	}
+	if delta {
+		data["accounting"] = "delta"
+	}
+	rt.emit("realtime.usage", data)
 }
 
 // reportOpenFailure records where a session open stopped. A cancelled open is
@@ -2234,4 +2356,15 @@ func (rt *RealtimeThinker) reportOpenFailure(trace *stepTrace, err error) {
 		"open_steps": trace.stepsMS(), "open_total_ms": durationMS(trace.total()),
 		"stopped_after": stoppedAfter, "waited_ms": durationMS(trace.pending()),
 	})
+}
+
+// applyPaused runs on the owning loop. PauseAll and TogglePause share it so a
+// live call stops listening and speaking instead of only being marked paused.
+func (t *Thinker) applyPaused(paused bool) {
+	if t.realtimePause != nil {
+		t.realtimePause(paused)
+		return
+	}
+	t.paused = paused
+	t.publishRuntimeStatus()
 }

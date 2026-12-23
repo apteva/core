@@ -994,6 +994,7 @@ type Thinker struct {
 	toolQueueOnce   sync.Once
 	toolQueue       chan toolCall
 	realtimeMode    bool
+	realtimePause   func(bool) // live audio side of a pause; nil for ordinary threads
 	toolGeneration  atomic.Uint64
 	toolCtx         context.Context
 	toolCancel      context.CancelFunc
@@ -4440,7 +4441,7 @@ func (t *Thinker) InjectWithParts(text string, parts []ContentPart) {
 }
 
 func (t *Thinker) TogglePause() {
-	_ = t.mutateRuntime(func() error { t.paused = !t.paused; t.publishRuntimeStatus(); return nil })
+	_ = t.mutateRuntime(func() error { t.applyPaused(!t.paused); return nil })
 	if t.threads != nil {
 		t.threads.PauseAll(t.status().Paused)
 	}

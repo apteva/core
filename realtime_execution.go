@@ -28,6 +28,47 @@ type realtimeBackend struct {
 	deliveredWork          map[string]bool
 	streamedText           string
 	streamKey              string
+	held                   []Event // finished results the session could not take yet
+	heldRetryAt            time.Time
+	heldBackoff            time.Duration
+}
+
+const realtimeHeldResults = 16
+
+// holdResult keeps a finished result for the next usable session. The inbox
+// hands each event over once, so returning without it would leave the caller
+// waiting for an answer that already exists.
+func (rt *RealtimeThinker) holdResult(event Event) {
+	b := &rt.backend
+	if len(b.held) >= realtimeHeldResults {
+		b.held = b.held[1:]
+	}
+	b.held = append(b.held, event)
+	b.heldBackoff = min(b.heldBackoff*2+250*time.Millisecond, 5*time.Second)
+	b.heldRetryAt = time.Now().Add(b.heldBackoff)
+	if rt.currentSession() == nil {
+		rt.recovery.Lock()
+		rt.recovery.want = true
+		rt.recovery.Unlock()
+	}
+	rt.wakeRecovery()
+}
+
+// redeliverHeldResults repeats the ordinary path, so a result superseded in the
+// meantime is dropped there and a delivered one is persisted and acknowledged.
+func (rt *RealtimeThinker) redeliverHeldResults() {
+	b := &rt.backend
+	if len(b.held) == 0 || rt.currentSession() == nil {
+		return
+	}
+	held := b.held
+	b.held, b.heldRetryAt = nil, time.Time{}
+	for _, event := range held {
+		rt.consumeThreadWork(event)
+	}
+	if len(b.held) == 0 {
+		b.heldBackoff = 0
+	}
 }
 
 func cloneRealtimeBoolMap(in map[string]bool) map[string]bool {
@@ -315,6 +356,15 @@ func (rt *RealtimeThinker) stopExecutionThread() {
 		b.worker.Thinker.Stop()
 	}
 }
+
+// discardExecutionThread removes the child of a conversation that never opened.
+// Its loop may not have started yet and then would not clean up on Stop alone.
+func (rt *RealtimeThinker) discardExecutionThread() {
+	if b := &rt.backend; b.worker != nil {
+		rt.threads.Kill(b.worker.ID)
+		b.worker = nil
+	}
+}
 func (rt *RealtimeThinker) maybeStartExecution() {
 	b := &rt.backend
 	if !rt.capabilities.CoreExecution || !b.want || rt.paused || rt.completionRequested() || rt.currentSession() == nil {
@@ -463,7 +513,8 @@ func (rt *RealtimeThinker) consumeThreadWork(event Event) {
 	}
 	if remainder != "" && (b.mode != "provider" || b.delegation == "") {
 		if err := rt.appendRealtimeContext(RealtimeContextUpdate{Kind: "commentary", Content: remainder, DelegationID: b.delegation, Work: w}); err != nil {
-			rt.emit("realtime.execution_delivery_error", map[string]any{"error": err.Error()})
+			rt.emit("realtime.execution_delivery_error", map[string]any{"error": err.Error(), "request_id": w.ID, "revision": w.Revision, "held": true})
+			rt.holdResult(event)
 			return
 		}
 	}
@@ -543,10 +594,23 @@ func (b *realtimeBackend) evidenceReady(now time.Time) bool {
 	return quiet >= 250*time.Millisecond
 }
 
+// A cough or line noise starts speech that never gets a caption. Results and
+// completion review stop waiting for it after a bounded silence. Starting
+// backend work keeps waiting, because it must not act on older words.
+const realtimeCaptionWait = 3 * time.Second
+
+func (rt *RealtimeThinker) awaitingCallerWords(now time.Time) bool {
+	heard := rt.callerSpeechAt.Load()
+	if voice := rt.lastCallerVoice.Load(); voice > heard {
+		heard = voice
+	}
+	return heard == 0 || now.Sub(time.Unix(0, heard)) < realtimeCaptionWait
+}
+
 // Caller speech redirects playback, not backend execution. Facts arriving while
 // a new utterance awaits captions may inform the model without requesting speech.
 func (rt *RealtimeThinker) executionChunkKind() string {
-	if rt.backend.speechPending || rt.callerSpeechPending.Load() {
+	if (rt.backend.speechPending || rt.callerSpeechPending.Load()) && rt.awaitingCallerWords(time.Now()) {
 		return "context"
 	}
 	return "commentary"
