@@ -103,6 +103,14 @@ func (s *prismSession) RequestResponse() error {
 	if s.parent != "" {
 		meta["prism_cause"] = "tool_continuation"
 		meta["prism_parent_response_id"] = s.parent
+		// One request has one cause. Text the caller sent while the tool ran
+		// joins the conversation so this continuation already answers it.
+		if s.text != "" {
+			if err := s.addHistory("user", s.text); err != nil {
+				return err
+			}
+			s.text = ""
+		}
 	} else if s.text != "" {
 		meta["prism_cause"] = "user_text"
 		response["prism_input_text"] = s.text

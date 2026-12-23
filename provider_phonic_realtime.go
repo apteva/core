@@ -14,10 +14,13 @@ import (
 
 type phonicSession struct {
 	*openaiRealtimeSession
-	responseID string
-	lastUsage  time.Time
-	mu         sync.Mutex
-	userText   string
+	// Phonic sends no item identity. Core needs one per reply to clear, credit
+	// and truncate playback, and one per caller turn to tell turns apart.
+	responseID  string
+	userItem    string
+	interrupted bool // reply cut short; its remaining chunks are stale
+	mu          sync.Mutex
+	userText    string
 }
 
 func phonicTools(tools []NativeTool) []map[string]any {
@@ -38,7 +41,8 @@ func openPhonic(ctx context.Context, p *voiceProvider, o RealtimeSessionOpts) (R
 	if err != nil {
 		return nil, fmt.Errorf("phonic dial: %w", err)
 	}
-	s := &phonicSession{openaiRealtimeSession: newVoiceTransport(p, o), lastUsage: time.Now()}
+	s := &phonicSession{openaiRealtimeSession: newVoiceTransport(p, o)}
+	s.lastMeteredAt = time.Now()
 	s.conn = conn
 	if br != nil {
 		s.conn = &voiceBufferedConn{conn, br}
@@ -95,27 +99,44 @@ func (s *phonicSession) translatePhonic(v phonicEvent) {
 		ev.Type = RealtimeEventTranscriptInput
 		ev.Transcript = v.Text
 		ev.Final = true
+		if s.userItem == "" {
+			s.userItem = "caller-" + generateAudioToken()
+		}
+		ev.ResponseID, ev.ItemID = "", s.userItem
+		s.userItem = ""
 	case "user_started_speaking":
+		s.userItem = "caller-" + generateAudioToken()
 		ev.Type = RealtimeEventSpeechStarted
+		ev.ResponseID, ev.ItemID = "", s.userItem
 	case "user_finished_speaking":
+		s.interrupted = false // whatever follows answers this turn
 		ev.Type = RealtimeEventSpeechStopped
 	case "assistant_started_speaking":
-		s.responseID = generateAudioToken()
+		s.interrupted = false
+		if s.responseID == "" { // audio may have opened this reply already
+			s.responseID = generateAudioToken()
+		}
 		ev.Type = RealtimeEventResponseStarted
 		ev.ResponseID = s.responseID
 	case "audio_chunk", "audio_chunk_response":
+		if s.interrupted {
+			return
+		}
+		if s.responseID == "" {
+			s.responseID = generateAudioToken()
+		}
+		item := "reply-" + s.responseID
 		if v.Text != "" {
-			s.emitControl(RealtimeEvent{Type: RealtimeEventTranscriptOutput, Transcript: v.Text, TranscriptDelta: true, ResponseID: s.responseID})
+			s.emitControl(RealtimeEvent{Type: RealtimeEventTranscriptOutput, Transcript: v.Text, TranscriptDelta: true, ResponseID: s.responseID, ItemID: item})
 		}
 		if v.Audio != "" {
-			s.translate(&openaiRealtimeEvent{Type: "response.audio.delta", Delta: v.Audio, ResponseID: s.responseID})
+			s.translate(&openaiRealtimeEvent{Type: "response.audio.delta", Delta: v.Audio, ResponseID: s.responseID, ItemID: item})
 		}
 		return
 	case "assistant_finished_speaking", "interrupted_response", "assistant_chose_not_to_respond":
 		ev.Type = RealtimeEventResponseDone
-		ev.Usage.SessionSeconds = time.Since(s.lastUsage).Seconds()
-		s.lastUsage = time.Now()
-		s.responseID = ""
+		ev.Usage.SessionSeconds = s.takeSessionSeconds(time.Now())
+		s.responseID, s.interrupted = "", v.Type == "interrupted_response"
 	case "tool_call":
 		ev.Type = RealtimeEventToolCall
 		ev.ToolCallID = v.ToolID

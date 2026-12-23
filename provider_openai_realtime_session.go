@@ -35,7 +35,8 @@ type realtimeOutboundFrame struct {
 // The outbox is never closed: Close signals done and closes the connection,
 // eliminating the enqueue-vs-close send-on-closed-channel race.
 type openaiRealtimeSession struct {
-	lastMeteredAt     time.Time
+	meterMu           sync.Mutex
+	lastMeteredAt     time.Time // guarded by meterMu; zero when time is not billed
 	onEvent           func(*openaiRealtimeEvent)
 	audioOutFormat    AudioFormat
 	audioOutRate      int
@@ -124,18 +125,48 @@ type openaiRealtimeEvent struct {
 	AudioStartMS int                      `json:"audio_start_ms,omitempty"`
 	Item         openaiRealtimeOutputItem `json:"item,omitempty"`
 
-	Response struct {
-		ID     string                     `json:"id"`
-		Status string                     `json:"status"`
-		Usage  openaiRealtimeUsage        `json:"usage"`
-		Output []openaiRealtimeOutputItem `json:"output,omitempty"`
-	} `json:"response,omitempty"`
+	Response openaiRealtimeResponse `json:"response,omitempty"`
 
-	Error struct {
-		Type    string `json:"type"`
-		Code    string `json:"code"`
-		Message string `json:"message"`
-	} `json:"error,omitempty"`
+	Error openaiRealtimeError `json:"error,omitempty"`
+}
+
+type openaiRealtimeResponse struct {
+	ID            string `json:"id"`
+	Status        string `json:"status"`
+	StatusDetails struct {
+		Reason string              `json:"reason"`
+		Error  openaiRealtimeError `json:"error"`
+	} `json:"status_details"`
+	Usage  openaiRealtimeUsage        `json:"usage"`
+	Output []openaiRealtimeOutputItem `json:"output,omitempty"`
+}
+
+type openaiRealtimeError struct {
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e openaiRealtimeError) String() string {
+	parts := make([]string, 0, 3)
+	for _, part := range []string{e.Type, e.Code, e.Message} {
+		if part = strings.TrimSpace(part); part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return strings.Join(parts, ": ")
+}
+
+// takeSessionSeconds returns the billed connection time not reported yet.
+func (s *openaiRealtimeSession) takeSessionSeconds(at time.Time) float64 {
+	s.meterMu.Lock()
+	defer s.meterMu.Unlock()
+	if s.lastMeteredAt.IsZero() || !at.After(s.lastMeteredAt) {
+		return 0
+	}
+	seconds := at.Sub(s.lastMeteredAt).Seconds()
+	s.lastMeteredAt = at
+	return seconds
 }
 
 func (p *OpenAIRealtimeProvider) openSession(ctx context.Context, opts RealtimeSessionOpts) (*openaiRealtimeSession, error) {
@@ -448,6 +479,9 @@ func (s *openaiRealtimeSession) translate(event *openaiRealtimeEvent) {
 	case "conversation.item.input_audio_transcription.completed":
 		base.Type, base.Transcript, base.Final = RealtimeEventTranscriptInput, event.Transcript, true
 		s.emitControl(base)
+	case "conversation.item.input_audio_transcription.failed":
+		base.Type, base.Err = RealtimeEventInputTranscriptLost, fmt.Errorf("input transcription failed: %s", event.Error)
+		s.emitControl(base)
 	case "input_audio_buffer.speech_started":
 		base.Type, base.AudioStartMS = RealtimeEventSpeechStarted, event.AudioStartMS
 		s.emitControl(base)
@@ -462,6 +496,13 @@ func (s *openaiRealtimeSession) translate(event *openaiRealtimeEvent) {
 	case "response.done":
 		usage := event.Response.Usage
 		base.Type, base.ResponseID = RealtimeEventResponseDone, event.Response.ID
+		if status := event.Response.Status; status != "" && status != "completed" {
+			base.ResponseStatus = status
+			base.ResponseError = event.Response.StatusDetails.Error.String()
+			if base.ResponseError == "" {
+				base.ResponseError = event.Response.StatusDetails.Reason
+			}
+		}
 		for _, item := range event.Response.Output {
 			if item.ID != "" {
 				delete(s.itemPhases, item.ID)
@@ -483,10 +524,7 @@ func (s *openaiRealtimeSession) translate(event *openaiRealtimeEvent) {
 			base.Usage.AudioOutputSeconds = float64(s.audioOutBytes.Swap(0)) / s.audioOutBytesPerSecond
 		}
 		base.Usage.TextInputMessages = int(s.textInputMessages.Swap(0))
-		if !s.lastMeteredAt.IsZero() {
-			base.Usage.SessionSeconds = at.Sub(s.lastMeteredAt).Seconds()
-			s.lastMeteredAt = at
-		}
+		base.Usage.SessionSeconds = s.takeSessionSeconds(at)
 		s.emitControl(base)
 	case "rate_limits.updated":
 		base.Type = RealtimeEventRateLimits

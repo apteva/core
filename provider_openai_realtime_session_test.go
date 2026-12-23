@@ -114,12 +114,7 @@ func TestOpenAIRealtimeTranslatesGAEventsAndUsage(t *testing.T) {
 
 func TestOpenAIRealtimeCarriesResponseLifecycleAndAudioPhase(t *testing.T) {
 	session := newTranslationSession()
-	session.translate(&openaiRealtimeEvent{Type: "response.created", Response: struct {
-		ID     string                     `json:"id"`
-		Status string                     `json:"status"`
-		Usage  openaiRealtimeUsage        `json:"usage"`
-		Output []openaiRealtimeOutputItem `json:"output,omitempty"`
-	}{ID: "response-1"}})
+	session.translate(&openaiRealtimeEvent{Type: "response.created", Response: openaiRealtimeResponse{ID: "response-1"}})
 	started := <-session.events
 	if started.Type != RealtimeEventResponseStarted || started.ResponseID != "response-1" {
 		t.Fatalf("started event = %#v", started)
