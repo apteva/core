@@ -727,7 +727,7 @@ func shouldCompactBeforeLLM(modelID string, messages []Message) bool {
 // back empty.
 func shouldRecoverFromEmptyResponse(usage TokenUsage, modelID string, messages []Message) bool {
 	maxTokens := ModelEffectiveContextWindow(modelID)
-	if usage.PromptTokens > 0 && maxTokens > 0 && float64(usage.PromptTokens) >= float64(maxTokens)*contextPressureTokenRatio {
+	if promptTokens := usage.contextTokens(); promptTokens > 0 && maxTokens > 0 && float64(promptTokens) >= float64(maxTokens)*contextPressureTokenRatio {
 		return true
 	}
 	if maxTokens > 0 {

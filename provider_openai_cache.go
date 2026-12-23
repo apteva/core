@@ -42,9 +42,43 @@ func openAIPromptCacheScopeFromContext(ctx context.Context) openAIPromptCacheSco
 	return scope
 }
 
+// openAIPromptCacheState remembers request options an endpoint turned down. It
+// is shared by a provider's clones, which each serve one request.
 type openAIPromptCacheState struct {
 	mu       sync.RWMutex
 	disabled bool
+	// reasoning maps an option set a model rejected to what is sent instead;
+	// nil means no reasoning control.
+	reasoning map[string]*oaiReasoning
+}
+
+func rejectedReasoningKey(model string, reasoning oaiReasoning) string {
+	return model + "|" + reasoning.Effort + "|" + reasoning.Summary
+}
+
+func (s *openAIPromptCacheState) rejectReasoning(model string, rejected oaiReasoning, instead *oaiReasoning) {
+	if instead != nil && instead.Effort == "" {
+		instead = nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reasoning == nil {
+		s.reasoning = map[string]*oaiReasoning{}
+	}
+	s.reasoning[rejectedReasoningKey(model, rejected)] = instead
+}
+
+// dropRejectedReasoning replaces reasoning options the model already rejected.
+func (s *openAIPromptCacheState) dropRejectedReasoning(model string, request *oaiResponsesRequest) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for request.Reasoning != nil {
+		instead, rejected := s.reasoning[rejectedReasoningKey(model, *request.Reasoning)]
+		if !rejected {
+			return
+		}
+		request.Reasoning = instead
+	}
 }
 
 func (s *openAIPromptCacheState) enabled() bool {

@@ -674,6 +674,7 @@ type TokenUsage struct {
 	CacheWriteTokens int
 	CompletionTokens int
 	AudioTokens      int // realtime providers only; billed at a separate rate
+	ContextTokens    int // prompt size of the last request when an answer took several; 0 otherwise
 }
 
 type ThinkRate int
@@ -3736,7 +3737,7 @@ func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider 
 	ctx = context.WithValue(ctx, requestTraceKey{}, request)
 	ctx = withBlobCallerThread(ctx, t.threadID)
 	ctx = withToolReadyObserver(ctx, onToolReady)
-	resp, err := chatProvider.Chat(ctx, messages, modelID, nativeTools, onChunk, onThinking, onToolChunk)
+	resp, err := chatUntilComplete(ctx, chatProvider, messages, modelID, nativeTools, onChunk, onThinking, onToolChunk)
 	if err == nil {
 		resp, err = validateProviderToolOutput(resp)
 	}
@@ -3795,6 +3796,10 @@ func isProviderOverloadError(err error) bool {
 	if err == nil {
 		return false
 	}
+	// An account without credit answers 429 too, on every model.
+	if _, ok := providerCredentialFailure(err); ok {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
 	for _, signal := range []string{
 		" 429", "error 429", "status 429", "status=429", "status_code\":429",
@@ -3831,8 +3836,11 @@ func (t *Thinker) callLLMWithRetryMessages(ctx context.Context, messages []Messa
 	if err := validateToolHistory(messages); err != nil {
 		return ChatResponse{}, err
 	}
-	ctx, cancelBudget := context.WithTimeout(ctx, 5*time.Minute)
+	caller := ctx
+	budget := llmCallBudget()
+	ctx, cancelBudget := context.WithTimeout(caller, budget)
 	defer cancelBudget()
+	var lastErr error // the failure of the attempt before this one
 	attempt := 0
 	attachmentRecoveryUsed := false
 	// The request as it was before its images were left out for a retry.
@@ -3978,7 +3986,14 @@ func (t *Thinker) callLLMWithRetryMessages(ctx context.Context, messages []Messa
 			}
 			return resp, nil
 		}
-		if ctx.Err() != nil {
+		// Running out of the budget is a failure to report, not a cancellation.
+		outOfBudget := caller.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded)
+		if outOfBudget {
+			if lastErr == nil || !errors.Is(err, context.DeadlineExceeded) {
+				lastErr = err
+			}
+			err = &llmBudgetError{Budget: budget, Last: lastErr}
+		} else if ctx.Err() != nil {
 			if t.telemetry != nil {
 				model := resp.Model
 				if model == "" {
@@ -4010,9 +4025,10 @@ func (t *Thinker) callLLMWithRetryMessages(ctx context.Context, messages []Messa
 				Iteration:      t.iteration,
 			})
 		}
-		if attempt >= 4 || permanentProviderError(primaryErr) || isContextLengthError(primaryErr) {
+		if outOfBudget || attempt >= 4 || permanentProviderError(primaryErr) || isContextLengthError(primaryErr) {
 			return resp, err
 		}
+		lastErr = err
 		delayFn := t.retryDelay
 		if delayFn == nil {
 			delayFn = providerRetryDelay
@@ -4030,6 +4046,9 @@ func (t *Thinker) callLLMWithRetryMessages(ctx context.Context, messages []Messa
 		case <-ctx.Done():
 			finishBackoff("cancelled")
 			stopRetryTimer(timer)
+			if caller.Err() == nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return resp, &llmBudgetError{Budget: budget, Last: lastErr}
+			}
 			return resp, ctx.Err()
 		case <-t.quit:
 			finishBackoff("cancelled")

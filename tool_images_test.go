@@ -390,7 +390,7 @@ func TestProvidersSendLabelledToolImagesInsideTheToolResult(t *testing.T) {
 	}
 	wire := string(mustJSON(t, capture.bodies[0]))
 	// Images sit inside the tool_result block, after its text.
-	block := wire[strings.Index(wire, `{"content":[{"text":"Two frames."`):]
+	block := wire[strings.Index(wire, `"content":[{"text":"Two frames."`):]
 	if !strings.Contains(block[:strings.Index(block, `"type":"tool_result"`)], `"media_type":"image/jpeg"`) {
 		t.Fatalf("anthropic images are not inside the tool_result: %s", wire)
 	}

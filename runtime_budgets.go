@@ -56,6 +56,14 @@ func permanentProviderError(err error) bool {
 	if errors.As(err, &invalid) || errors.Is(err, ErrProviderUnavailable) || errors.As(err, &skipped) {
 		return true
 	}
+	var cut *outputTruncatedError
+	var blocked *responseBlockedError
+	if errors.As(err, &cut) || errors.As(err, &blocked) {
+		return true
+	}
+	if _, ok := providerCredentialFailure(err); ok {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	for _, code := range []string{"api error 400:", "api error 401:", "api error 402:", "api error 403:", "api error 404:", "api error 422:", "invalid_api_key", "invalid api key"} {
 		if strings.Contains(msg, code) {
