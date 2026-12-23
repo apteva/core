@@ -58,6 +58,16 @@ Default port: `3210` (set with `API_PORT` env var)
 | `/config` | GET/PUT | Read/update config (directive, MCP servers, providers) |
 | `/pause` | POST | Toggle pause/resume |
 
+`/status` also reports `mcp_unavailable`, the configured MCP servers that are
+down with their last error and next background retry (5 seconds after the first
+failure, then at growing intervals up to 5 minutes), and `tool_archive`, the
+size and limit of the tool-result archive.
+
+`PUT /config` connects the MCP servers it names before it changes anything, for
+at most a minute, while the agent goes on. Nothing is applied when a server the
+change needs stays down (500 with `failed_mcp_servers`), when the caller
+disconnects first, or when the servers changed meanwhile (409).
+
 ## Core Tools
 
 Always available to all threads:

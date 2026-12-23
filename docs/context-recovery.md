@@ -72,6 +72,11 @@ RUN_LLM_INTEGRATION_TESTS=1 VENICE_API_KEY=... GOWORK=off go test -run '^TestInt
 Archives use the existing private, content-addressed tool-result archive and
 its size/quota limits. Request and journal references are recorded in recovery
 diagnostics; payload receipts and state notes retain references in context.
+The archive is limited to 1 GiB (`APTEVA_TOOL_ARCHIVE_MAX_BYTES`) and nothing in
+it is deleted to make room. When it is full the agent keeps running: a large
+tool result is saved as an excerpt with a "not archived" marker, and
+`tool_archive` in `/status` shows the usage and the number of such results.
+Recovery snapshots may use a quarter more.
 Archive/checkpoint failure leaves the original live context intact.
 
 If no safe reduction fits, the execution fails with `context_management_failed`
