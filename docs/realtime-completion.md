@@ -9,7 +9,10 @@ bridge control. Renderers should send `playback.ready` on connection to allow
 Core to wait for acknowledgement of the very first utterance. It accepts no new caller input, tools,
 configuration refresh, reconnection, or model response requests during finishing.
 
-Finishing has a five-second bound. After the utterance and output settle, a
+Finishing ends as `timed_out` after five seconds without progress. Progress is
+audio being generated, leaving Core's queue, or being acknowledged by the
+renderer, so a long closing plays to its end. A hard cap of 150 seconds, the full
+output buffer plus 30 seconds, applies if progress never ends. After the utterance and output settle, a
 100 ms quiet period allows trailing provider-final transcripts to arrive.
 Explicit stops, context cancellation, and an absent/disconnected audio bridge
 end finishing promptly. Core does not wait for the caller's goodbye. A text-only

@@ -141,6 +141,7 @@ func (rt *RealtimeThinker) acceptAudioLaneEvent(source RealtimeSession, generati
 	if e.Type == RealtimeEventAudioOut {
 		rt.noteCompletionEvent(e)
 		rt.responseStarted()
+		rt.noteResponseAudio(e.ResponseID)
 		rt.recovery.Lock()
 		rt.recovery.lastOutput = time.Now()
 		rt.recovery.outputBytes += uint64(len(e.Audio))
@@ -170,6 +171,10 @@ func (rt *RealtimeThinker) acceptAudioLaneEvent(source RealtimeSession, generati
 	}
 	if e.Type == RealtimeEventTranscriptOutput {
 		rt.preflightAudioTranscript(e)
+	}
+	if e.Type == RealtimeEventResponseDone || e.Type == RealtimeEventUtteranceDone {
+		// Here, in provider order: the actor may be several events behind.
+		rt.markOutputFinished(e)
 	}
 	if e.Type == RealtimeEventSpeechStarted {
 		rt.clearCallerInterruptedPlayback("provider_speech_started", false, false)
@@ -224,6 +229,7 @@ func (rt *RealtimeThinker) forwardRealtimeAudio(event RealtimeEvent, generation 
 			rt.playedItemID, rt.playedMS = event.ItemID, 0
 			rt.playbackTracked = false
 		}
+		rt.outputResponseID, rt.outputFinished = event.ResponseID, false
 		endMS := (rt.outputBytes + len(event.Audio)) * 1000 / rt.outputRate()
 		frame := RealtimeAudioFrame{providerObservedAt: event.ObservedAt, timing: rt.currentTiming(), Audio: event.Audio, SessionGeneration: generation, queuedAt: time.Now(), ResponseID: event.ResponseID, ItemID: event.ItemID, AudioEndMS: endMS, audioEndBytes: rt.outputBytes + len(event.Audio), Silent: event.AudioSilence}
 		frame.providerReadStartedAt, frame.providerReadReturnedAt = event.providerReadStartedAt, event.providerReadReturnedAt
@@ -249,7 +255,25 @@ func (rt *RealtimeThinker) forwardRealtimeAudio(event RealtimeEvent, generation 
 	return true
 }
 
-const realtimeOutputBufferDuration = 15 * time.Second
+// Providers generate speech several times faster than it plays, so a long answer
+// is mostly backlog. It is kept while the renderer advances. A renderer that
+// accepts nothing for the stall limit gets the explicit failure instead.
+const (
+	realtimeOutputStallLimit     = 15 * time.Second
+	realtimeOutputBufferDuration = 120 * time.Second
+)
+
+// outputStalledLocked reports audio that waited the full stall limit without
+// the renderer taking or playing any. Caller holds outputMu.
+func (rt *RealtimeThinker) outputStalledLocked(pending int, now time.Time) bool {
+	progress := rt.delivery.progress()
+	delivered := [2]int{progress[1], progress[2]}
+	if pending == 0 || rt.outputProgressAt.IsZero() || delivered != rt.outputDelivered {
+		rt.outputDelivered, rt.outputProgressAt = delivered, now
+		return false
+	}
+	return now.Sub(rt.outputProgressAt) > realtimeOutputStallLimit
+}
 
 // Includes the public channel and any frame currently being written by the bridge.
 func (rt *RealtimeThinker) queueRealtimeOutputLocked(frame RealtimeAudioFrame) bool {
@@ -273,6 +297,12 @@ func (rt *RealtimeThinker) queueRealtimeOutputLocked(frame RealtimeAudioFrame) b
 func (rt *RealtimeThinker) pumpRealtimeOutput() {
 	rt.outputMu.Lock()
 	defer rt.outputMu.Unlock()
+	pending, _, _ := rt.delivery.snapshot()
+	stalled := rt.outputStalledLocked(pending, time.Now()) && len(rt.outputPending) > 0
+	if stalled {
+		rt.failAudioLane(rt.currentSession(), "output_age_limit", fmt.Errorf("renderer took no audio for %s", realtimeOutputStallLimit))
+		return
+	}
 	if !rt.flushRendererControlsLocked() {
 		return
 	}
@@ -285,10 +315,6 @@ func (rt *RealtimeThinker) pumpRealtimeOutputLocked() {
 			f.timing.written(f.ResponseID, f.ItemID, time.Time{}, len(f.Audio), false)
 			f.written(false)
 		} else {
-			if time.Since(f.queuedAt) > realtimeOutputBufferDuration {
-				rt.failAudioLane(rt.currentSession(), "output_age_limit", fmt.Errorf("output exceeded maximum queue age"))
-				return
-			}
 			select {
 			case rt.audioOut <- f:
 			default:

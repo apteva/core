@@ -103,11 +103,26 @@ func takeOrderedAudio(output chan RealtimeAudioFrame, received RealtimeAudioFram
 }
 
 type audioBridgeConnection struct {
+	thread   string // current thread ID, guarded by audioBridgeMu
 	cancel   context.CancelCauseFunc
 	socket   *realtimeBridgeSocket
 	output   chan RealtimeAudioFrame
 	released chan struct{} // closed once this writer stops reading output
 	reading  bool          // guarded by audioBridgeMu
+}
+
+// threadID follows renames, so receipts and the final disconnect reach the
+// thread this bridge serves and not a later one that took its old name.
+func (live *audioBridgeConnection) threadID() string {
+	audioBridgeMu.Lock()
+	defer audioBridgeMu.Unlock()
+	return live.thread
+}
+
+func audioBridgeAttached(threadID string) bool {
+	audioBridgeMu.Lock()
+	defer audioBridgeMu.Unlock()
+	return audioBridgeLive[threadID] != nil
 }
 
 // acquireAudioBridgeOutput makes live the only writer for its output channel.
@@ -467,6 +482,11 @@ func renameAudioBridgeThread(oldID, newID string) {
 		delete(audioBridgeLive, oldID)
 		audioBridgeLive[newID] = live
 	}
+	for _, output := range audioBridgeOutputs {
+		if output.thread == oldID {
+			output.thread = newID
+		}
+	}
 }
 
 // claimAudioBridge atomically pops a registration by token. Returns
@@ -694,7 +714,7 @@ func (a *APIServer) realtimeAudioHandler(w http.ResponseWriter, r *http.Request)
 	// frames. Both paths share realtimeBridgeSocket, which serializes entire
 	// WebSocket frames (including reader-generated pong and close responses).
 	ctx, cancel := context.WithCancelCause(r.Context())
-	live := &audioBridgeConnection{cancel: cancel, socket: socket, output: reg.audioOut, released: make(chan struct{})}
+	live := &audioBridgeConnection{thread: thread, cancel: cancel, socket: socket, output: reg.audioOut, released: make(chan struct{})}
 	audioBridgeMu.Lock()
 	audioBridgeLive[thread] = live
 	audioBridgeMu.Unlock()
@@ -702,11 +722,11 @@ func (a *APIServer) realtimeAudioHandler(w http.ResponseWriter, r *http.Request)
 	readerDone := make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		if readErr := runRealtimeAudioBridgeReader(ctx, socket, reg, a, thread); readErr != nil {
+		if readErr := runRealtimeAudioBridgeReader(ctx, socket, reg, a, live.threadID); readErr != nil {
 			end := classifyRealtimeBridgeError("client", "read", readErr)
 			logMsg("REALTIME-AUDIO", fmt.Sprintf(
 				"read end for thread=%s operation=%s class=%s: %v",
-				thread, end.data.Operation, end.data.ErrorClass, readErr,
+				live.threadID(), end.data.Operation, end.data.ErrorClass, readErr,
 			))
 			cancel(end)
 		}
@@ -731,7 +751,7 @@ func (a *APIServer) realtimeAudioHandler(w http.ResponseWriter, r *http.Request)
 				}
 				delay = elapsed
 			}
-			a.thinker.telemetry.Emit("realtime.playback_clear_sent", thread, map[string]any{"item_id": message.ItemID, "interrupt_to_bridge_clear_ms": delay, "playback_clear_confirmed": false})
+			a.thinker.telemetry.Emit("realtime.playback_clear_sent", live.threadID(), map[string]any{"item_id": message.ItemID, "interrupt_to_bridge_clear_ms": delay, "playback_clear_confirmed": false})
 		}
 		return nil
 	}
@@ -793,7 +813,7 @@ func (a *APIServer) realtimeAudioHandler(w http.ResponseWriter, r *http.Request)
 				frame.timing.writtenBytes(frame.ResponseID, frame.ItemID, time.Now(), len(frame.Audio), written)
 				frame.writtenBytes(written)
 			}
-			logMsg("REALTIME-AUDIO", fmt.Sprintf("write end for thread=%s: %v", thread, err))
+			logMsg("REALTIME-AUDIO", fmt.Sprintf("write end for thread=%s: %v", live.threadID(), err))
 			termination = classifyRealtimeBridgeError("core", "write", err)
 			if ctx.Err() != nil {
 				termination = classifyRealtimeBridgeError("context", "close", context.Cause(ctx))
@@ -810,7 +830,7 @@ func (a *APIServer) realtimeAudioHandler(w http.ResponseWriter, r *http.Request)
 	// queued for the previous renderer are stale for this fresh player.
 	carried := acquireAudioBridgeOutput(live)
 	if a.thinker != nil && a.thinker.threads != nil {
-		_, t := a.thinker.threads.findManagedThread(thread)
+		_, t := a.thinker.threads.findManagedThread(live.threadID())
 		if t != nil && t.Realtime != nil {
 			t.Realtime.discardStaleRendererControls(reg.control)
 		}
@@ -871,7 +891,7 @@ func (a *APIServer) realtimeAudioHandler(w http.ResponseWriter, r *http.Request)
 				continue
 			}
 			if err := writeControl(control); err != nil {
-				logMsg("REALTIME-AUDIO", fmt.Sprintf("control write end for thread=%s: %v", thread, err))
+				logMsg("REALTIME-AUDIO", fmt.Sprintf("control write end for thread=%s: %v", live.threadID(), err))
 				termination = classifyRealtimeBridgeError("core", "write", err)
 				cancel(termination)
 			}
@@ -887,7 +907,7 @@ func (a *APIServer) realtimeAudioHandler(w http.ResponseWriter, r *http.Request)
 		code := realtimeBridgeCloseCode(termination)
 		reason := termination.data.CloseReason
 		if err := socket.writeClose(code, reason); err != nil {
-			logMsg("REALTIME-AUDIO", fmt.Sprintf("close write end for thread=%s: %v", thread, err))
+			logMsg("REALTIME-AUDIO", fmt.Sprintf("close write end for thread=%s: %v", live.threadID(), err))
 			if termination.data.Normal {
 				termination = classifyRealtimeBridgeError("core", "close", err)
 			}
@@ -914,7 +934,7 @@ func (a *APIServer) realtimeAudioHandler(w http.ResponseWriter, r *http.Request)
 	select {
 	case <-readerDone:
 	case <-time.After(time.Second):
-		logMsg("REALTIME-AUDIO", fmt.Sprintf("reader did not stop promptly for thread=%s", thread))
+		logMsg("REALTIME-AUDIO", fmt.Sprintf("reader did not stop promptly for thread=%s", live.threadID()))
 	}
 
 	audioBridgeMu.Lock()
@@ -927,13 +947,19 @@ func (a *APIServer) realtimeAudioHandler(w http.ResponseWriter, r *http.Request)
 
 	termination.data.ConnectedMS = time.Since(connectedAt).Milliseconds()
 	if a.thinker != nil && a.thinker.telemetry != nil {
-		a.thinker.telemetry.Emit("realtime.bridge_disconnected", thread, termination.data)
+		a.thinker.telemetry.Emit("realtime.bridge_disconnected", live.threadID(), termination.data)
 	}
 	// Only the bridge that still owns the output reports a disconnect. A
 	// replaced bridge must not end provider input or arm the kill timer for a
 	// call that is healthy on its successor.
 	if releaseAudioBridgeOutput(live) && a.thinker != nil && a.thinker.threads != nil {
-		a.thinker.threads.realtimeBridgeDisconnected(thread)
+		a.thinker.threads.realtimeBridgeDisconnected(live.threadID())
+	}
+	// Cleanup may have run while this handler was still parking frames.
+	if a.thinker != nil && a.thinker.threads != nil {
+		if _, t := a.thinker.threads.findManagedThread(live.threadID()); t == nil {
+			discardCarriedAudio(reg.audioOut)
+		}
 	}
 }
 
@@ -942,7 +968,7 @@ func runRealtimeAudioBridgeReader(
 	socket *realtimeBridgeSocket,
 	reg *audioBridgeRegistration,
 	a *APIServer,
-	thread string,
+	threadID func() string,
 ) error {
 	reader := wsutil.Reader{
 		Source:         socket.conn,
@@ -995,29 +1021,29 @@ func runRealtimeAudioBridgeReader(
 						socket.window.configure(control.CapacityMS)
 					}
 					if control.Evidence == "" || validPlaybackEvidence(control.Evidence) {
-						_, t := a.thinker.threads.findManagedThread(thread)
+						_, t := a.thinker.threads.findManagedThread(threadID())
 						if t != nil && t.Realtime != nil {
 							t.Realtime.delivery.setEvidence(control.Evidence)
 						}
-						a.thinker.threads.realtimePlaybackReady(thread)
-						socket.readyOnce.Do(func() { a.thinker.threads.realtimeBridgeConnected(thread) })
+						a.thinker.threads.realtimePlaybackReady(threadID())
+						socket.readyOnce.Do(func() { a.thinker.threads.realtimeBridgeConnected(threadID()) })
 					}
 				case "playback.cleared":
 					if control.Scope != "" && control.Scope != "local" && control.Scope != "stream" {
 						continue
 					}
 					socket.window.clear(control.Generation, control.ItemID)
-					_, t := a.thinker.threads.findManagedThread(thread)
+					_, t := a.thinker.threads.findManagedThread(threadID())
 					if t != nil && t.Realtime != nil {
 						t.Realtime.emit("realtime.renderer_clear", map[string]any{"item_id": control.ItemID, "session_generation": control.Generation, "scope": control.Scope, "remote_playback_confirmed": false})
 						if control.Generation == 0 || generationForAudioFrame(t.Realtime) == control.Generation {
-							a.thinker.threads.realtimePlaybackCleared(thread, control.ItemID)
+							a.thinker.threads.realtimePlaybackCleared(threadID(), control.ItemID)
 						}
 					}
 				case "playback.progress":
 					if control.ItemID != "" && control.AudioEndMS >= 0 {
 						if control.Evidence == "" || validPlaybackEvidence(control.Evidence) {
-							_, t := a.thinker.threads.findManagedThread(thread)
+							_, t := a.thinker.threads.findManagedThread(threadID())
 							if t != nil && t.Realtime != nil {
 								socket.window.progress(control.Generation, control.ItemID, control.AudioEndMS)
 								t.Realtime.acknowledgePlaybackEvidence(control.ItemID, control.AudioEndMS, control.Generation, control.Evidence)
@@ -1029,15 +1055,15 @@ func runRealtimeAudioBridgeReader(
 						// The renderer dropped this item's audio; its credit will never be
 						// reported as played and must not keep the window closed.
 						socket.window.clear(control.Generation, control.ItemID)
-						_, t := a.thinker.threads.findManagedThread(thread)
+						_, t := a.thinker.threads.findManagedThread(threadID())
 						if t != nil && t.Realtime != nil {
 							t.Realtime.rendererPlaybackOverflowForGeneration(control.ItemID, control.Generation)
 						}
 					}
 				case "input.speech_stopped":
-					a.thinker.threads.realtimeInputSpeechStopped(thread)
+					a.thinker.threads.realtimeInputSpeechStopped(threadID())
 				case "input.speech_started":
-					a.thinker.threads.realtimeInputSpeechStarted(thread)
+					a.thinker.threads.realtimeInputSpeechStarted(threadID())
 				}
 			}
 			continue
@@ -1051,7 +1077,7 @@ func runRealtimeAudioBridgeReader(
 		// Managed input goes straight to the duration-budgeted queue; never wait
 		// behind provider recovery or stop reading interruption/lifecycle controls.
 		if a.thinker != nil && a.thinker.threads != nil {
-			_, t := a.thinker.threads.findManagedThread(thread)
+			_, t := a.thinker.threads.findManagedThread(threadID())
 			if t != nil && t.Realtime != nil {
 				t.Realtime.admitRealtimeAudio(data, time.Now())
 				continue
@@ -1083,7 +1109,7 @@ func runRealtimeAudioBridgeReader(
 			return context.Cause(ctx)
 		case <-timer.C:
 			if a.thinker != nil && a.thinker.telemetry != nil {
-				a.thinker.telemetry.Emit("realtime.audio_overflow", thread, map[string]any{
+				a.thinker.telemetry.Emit("realtime.audio_overflow", threadID(), map[string]any{
 					"direction": "input", "bytes": len(data), "reason": "thread_backpressure",
 				})
 			}

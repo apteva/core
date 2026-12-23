@@ -70,7 +70,7 @@ func (rt *RealtimeThinker) noteCompletionTranscript(e RealtimeEvent) {
 }
 func (rt *RealtimeThinker) completionReviewReady(now time.Time) bool {
 	c := &rt.completionReview
-	if !rt.completionReviewEnabled() || rt.completionRequested() || rt.paused || rt.currentSession() == nil || rt.backend.active || rt.backend.want || rt.pendingToolWork() || rt.callerSpeechPending.Load() {
+	if !rt.completionReviewEnabled() || rt.completionRequested() || rt.paused || rt.currentSession() == nil || rt.backend.active || rt.backend.want || rt.pendingToolWork() || rt.callerSpeechPending.Load() && rt.awaitingCallerWords(now) {
 		return false
 	}
 	if !c.caller || !c.assistant || now.Sub(c.lastTranscript) < completionReviewQuiet {

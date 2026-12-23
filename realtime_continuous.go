@@ -92,6 +92,7 @@ func (rt *RealtimeThinker) observeContinuousIdle() {
 			return
 		}
 		rt.continuous.lastRelease = time.Time{}
+		rt.markOutputFinished(RealtimeEvent{})
 		rt.currentTiming().finish("", "", "application_observed_quiet")
 		_, _, backlog := rt.delivery.snapshot()
 		rt.emit("realtime.playback_idle", backlog)

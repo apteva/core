@@ -1041,6 +1041,7 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 			thread.Realtime = rt
 			tm.mu.Unlock()
 			rt.setInitialMessage(thread.initialMessage)
+			tm.armFirstBridge(thread)
 			thinker.startRunLoop(rt.Run)
 		} else {
 			thinker.startRunLoop(thinker.Run)
@@ -1125,12 +1126,8 @@ func (tm *ThreadManager) RenewRealtimeAudioToken(id string) (string, error) {
 	if thread == nil || owner == nil || !thread.IsRealtime || thread.audioIn == nil || thread.audioOut == nil {
 		return "", fmt.Errorf("realtime thread %q not found", id)
 	}
-	owner.mu.Lock()
-	if thread.bridgeCleanupTimer != nil {
-		thread.bridgeCleanupTimer.Stop()
-		thread.bridgeCleanupTimer = nil
-	}
-	owner.mu.Unlock()
+	// The new token may never be used, for example when the caller is gone.
+	owner.armFirstBridge(thread)
 	if thread.Realtime != nil {
 		data := thread.Realtime.shutdownData()
 		data["trigger"], data["reason"] = "audio_bridge_renewed", "audio_bridge_renewed"
@@ -1212,16 +1209,43 @@ func (tm *ThreadManager) realtimeBridgeDisconnected(id string) {
 	if thread.BridgeDisconnectTTL <= 0 {
 		return
 	}
-	owner.mu.Lock()
+	owner.armBridgeCleanup(thread, thread.BridgeDisconnectTTL)
+}
+
+// armFirstBridge bounds the wait for a bridge that was offered but has not
+// connected. A disconnect timer alone never starts when no bridge ever comes,
+// and the provider session would then stay open for good. An outbound call can
+// ring for longer than the disconnect grace, so wait as long as the token lives.
+func (tm *ThreadManager) armFirstBridge(thread *Thread) {
+	if thread.BridgeDisconnectTTL > 0 && thread.audioOut != nil {
+		wait := audioBridgeTTL
+		if thread.BridgeDisconnectTTL > wait {
+			wait = thread.BridgeDisconnectTTL
+		}
+		tm.armBridgeCleanup(thread, wait)
+	}
+}
+
+func (tm *ThreadManager) armBridgeCleanup(thread *Thread, wait time.Duration) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
 	if thread.bridgeCleanupTimer != nil {
 		thread.bridgeCleanupTimer.Stop()
 	}
-	ttl := thread.BridgeDisconnectTTL
-	thread.bridgeCleanupTimer = time.AfterFunc(ttl, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(wait, func() {
+		// Read the ID now: the thread may have been renamed since.
+		tm.mu.Lock()
+		id := thread.ID
+		current := tm.threads[id] == thread && thread.bridgeCleanupTimer == timer && !thread.bridgeConnected
+		tm.mu.Unlock()
+		if !current || audioBridgeAttached(id) {
+			return
+		}
 		logMsg("REALTIME-AUDIO", fmt.Sprintf("bridge grace expired for thread=%s; stopping", id))
-		owner.KillWithReason(id, "audio_disconnected")
+		tm.KillWithReason(id, "audio_disconnected")
 	})
-	owner.mu.Unlock()
+	thread.bridgeCleanupTimer = timer
 }
 
 // resolveSend resolves aliases and routes an agent-originated message. System
@@ -2161,6 +2185,7 @@ func (tm *ThreadManager) Start(id string) error {
 				return fmt.Errorf("realtime open: %w", err)
 			}
 		}
+		owner.armFirstBridge(thread)
 		thread.Thinker.startRunLoop(thread.Realtime.Run)
 	} else {
 		thread.Thinker.startRunLoop(thread.Thinker.Run)
@@ -2774,12 +2799,7 @@ func (tm *ThreadManager) PauseAll(paused bool) {
 	}
 	tm.mu.RUnlock()
 	for _, t := range all {
-		_ = t.mutateRuntime(func() error {
-			t.paused = paused
-			t.treePaused.Store(paused)
-			t.publishRuntimeStatus()
-			return nil
-		})
+		_ = t.mutateRuntime(func() error { t.applyPaused(paused); return nil })
 	}
 	for _, child := range children {
 		child.PauseAll(paused)
@@ -2814,6 +2834,9 @@ func (tm *ThreadManager) cleanupThreadInstance(id string, expected *Thinker) {
 		completionReason = thread.Realtime.completionCloseReason()
 	}
 	unregisterAudioBridge(id, completionReason)
+	if thread != nil {
+		discardCarriedAudio(thread.audioOut)
+	}
 	if thread != nil && thread.Realtime != nil {
 		thread.reportRealtimeTermination()
 	}

@@ -39,7 +39,7 @@ func (a *APIServer) realtimeRendererContract(thread string, r *http.Request) str
 			localInterruption = t.Realtime.capabilities.RendererInterruption && !providerInterruption
 		}
 	}
-	raw, _ := json.Marshal(map[string]any{"version": 1, "audio_format": media.format(), "sample_rate": media.rate(), "channels": 1, "provider_state": providerState, "provider_state_events": true, "continuous_conversation": continuous, "input_speech_events": inputSpeech, "local_interruption_required": localInterruption, "provider_interruption": providerInterruption, "scoped_cancellation": true, "receipt_evidence": true, "playback_flow_control": true, "max_input_buffer_ms": 5000, "max_output_buffer_ms": 15000})
+	raw, _ := json.Marshal(map[string]any{"version": 1, "audio_format": media.format(), "sample_rate": media.rate(), "channels": 1, "provider_state": providerState, "provider_state_events": true, "continuous_conversation": continuous, "input_speech_events": inputSpeech, "local_interruption_required": localInterruption, "provider_interruption": providerInterruption, "scoped_cancellation": true, "receipt_evidence": true, "playback_flow_control": true, "max_input_buffer_ms": 5000, "max_output_buffer_ms": realtimeOutputBufferDuration.Milliseconds()})
 	return string(raw)
 }
 

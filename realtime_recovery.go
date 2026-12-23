@@ -98,7 +98,7 @@ func (rt *RealtimeThinker) closeForRecovery(session RealtimeSession, planned boo
 	if !busy && !tools {
 		r.resume = session
 	}
-	r.want = r.want || busy || tools || bridge
+	r.want = r.want || busy || tools || bridge || len(rt.backend.held) > 0
 	r.continueTurn = r.continueTurn || (busy && r.hadInput) || tools
 	if reason == "tool_result_delivery_failed" || reason == "response_request_failed" {
 		r.continueTurn, r.want, r.resume = true, true, nil
@@ -159,6 +159,21 @@ func (rt *RealtimeThinker) newRealtimeCallerTurn() {
 	rt.recovery.Unlock()
 }
 
+// noteNewCallerItem handles the first words of a caller item. Providers that
+// only send final transcripts deliver them while the reply already runs. The
+// tools used in this session may then belong to that same turn, so they stay
+// listed for a later reconnect. Tools blocked by an earlier reconnect do not:
+// this item was spoken after it.
+func (rt *RealtimeThinker) noteNewCallerItem(final bool) {
+	if !final || !rt.pendingToolWork() && !rt.responseInProgress() {
+		rt.newRealtimeCallerTurn()
+		return
+	}
+	rt.recovery.Lock()
+	rt.recovery.blockedTools = map[string]bool{}
+	rt.recovery.Unlock()
+}
+
 func (rt *RealtimeThinker) queueRecoveryAudio(audio []byte) {
 	rt.input.push(audio, time.Now())
 	rt.wakeRecovery()
@@ -172,6 +187,7 @@ func (rt *RealtimeThinker) flushRecoveryInput() {
 	for _, event := range input {
 		rt.handleBusEvent(event)
 	}
+	rt.redeliverHeldResults()
 	if !rt.audioLane.active.Load() {
 		if session := rt.currentSession(); session != nil {
 			rt.drainRealtimeInput(session)
