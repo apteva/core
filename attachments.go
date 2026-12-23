@@ -242,6 +242,9 @@ func isProviderRequestRejection(err error) bool {
 	if err == nil {
 		return false
 	}
+	if _, ok := providerCredentialFailure(err); ok {
+		return false
+	}
 	msg := strings.ToLower(err.Error())
 	for _, code := range []string{"api error 400:", "api error 413:", "api error 415:", "api error 422:"} {
 		if strings.Contains(msg, code) {

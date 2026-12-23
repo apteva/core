@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -179,9 +180,11 @@ func providerConfigFingerprints(configs []ProviderConfig) map[string]string {
 
 // providerCredentialFailure reports errors that mean the provider cannot
 // serve any request with its current credentials or account: a rejected key,
-// a refused permission or exhausted billing. Errors about one request (400,
-// 404, 422, context length) and transient ones (429, 5xx, timeouts) say
-// nothing about the provider's health.
+// a refused permission or exhausted billing. Some vendors report these with
+// the status of a bad request (400) or a rate limit (429), so their documented
+// error codes are matched too. Other errors about one request (400, 404, 422,
+// context length) and transient ones (429, 5xx, timeouts) say nothing about
+// the provider's health.
 func providerCredentialFailure(err error) (string, bool) {
 	if err == nil {
 		return "", false
@@ -197,13 +200,33 @@ func providerCredentialFailure(err error) (string, bool) {
 		{"api error 403:", "access denied (HTTP 403)"},
 		{"invalid_api_key", "invalid API key"},
 		{"invalid api key", "invalid API key"},
+		// Google answers 400 to a bad key.
+		{"api_key_invalid", "invalid API key"},
+		{"api key not valid", "invalid API key"},
+		// Anthropic answers 400 without credit, and 429 at a spend limit.
+		{"credit balance is too low", "no credit left"},
+		{"enforced_spend_limit_reached", "spend limit reached"},
+		// OpenAI answers 429 to all of these.
+		{"insufficient_quota", "no credit left"},
+		{"credit_balance_exhausted", "no credit left"},
+		{"organization_spend_limit_exceeded", "spend limit reached"},
+		{"project_spend_limit_exceeded", "spend limit reached"},
+		{"api_key_spend_limit_exceeded", "spend limit reached"},
+		{"organization_usage_limit_exceeded", "usage limit reached"},
+		// Kimi and GLM (code 1113) answer 429 without credit.
+		{"exceeded_current_quota_error", "no credit left"},
 	} {
 		if strings.Contains(msg, rule.needle) {
 			return rule.reason, true
 		}
 	}
+	if glmNoCredit.MatchString(msg) {
+		return "no credit left", true
+	}
 	return "", false
 }
+
+var glmNoCredit = regexp.MustCompile(`"code"\s*:\s*"?1113\b`)
 
 // providerUnhealthyError stands in for a provider that was not called
 // because its credentials or account were rejected recently.

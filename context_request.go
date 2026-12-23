@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 )
@@ -54,13 +55,29 @@ func isContextLengthError(err error) bool {
 		return true
 	}
 	s := strings.ToLower(err.Error())
-	for _, needle := range []string{"context_length_exceeded", "maximum context length", "exceeds the context window", "prompt is too long", "input is too long", "input token count exceeds", "request too large for model"} {
+	for _, needle := range contextLengthNeedles {
 		if strings.Contains(s, needle) {
 			return true
 		}
 	}
-	return false
+	return geminiInputTooLong.MatchString(s)
 }
+
+// contextLengthNeedles are the providers' own words for a request that does
+// not fit the model, in lower case.
+var contextLengthNeedles = []string{
+	"context_length_exceeded", "maximum context length", "exceeds the context window", "prompt is too long",
+	"input is too long", "input token count exceeds", "request too large for model",
+	"model_context_window_exceeded", // Anthropic stop reason
+	"input token length too long",   // Kimi
+	"exceeded model token limit",    // Kimi and Kimi Code
+	"prompt too long", "prompt 超长",  // GLM, error code 1261
+}
+
+// Gemini puts the count inside the sentence: "The input token count (1234567)
+// exceeds the maximum number of tokens allowed (1048576)."
+var geminiInputTooLong = regexp.MustCompile(`input token count\s*\(?[\d,]*\)?\s*exceeds the maximum`)
+
 func providerExecutionFailureReason(err error) string {
 	var invalid *toolNameError
 	if errors.As(err, &invalid) {
