@@ -153,11 +153,19 @@ func TestMemoryHistoryIncompleteAndCorruptLines(t *testing.T) {
 		t.Fatalf("lost completed tail: %+v", b)
 	}
 	commitMemoryBatch(t, h, b)
-	if err := os.WriteFile(p, []byte(full+"not json\n"), 0600); err != nil {
+	// A corrupt complete line costs that line only, for the review and the
+	// search, and the entries after it are still read.
+	after := "{\"role\":\"user\",\"content\":\"third kayak\"}\n"
+	if err := os.WriteFile(p, []byte(full+"not json\n"+after), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if r := h.review(context.Background(), nil); !r.IsError {
-		t.Fatal("silently skipped corrupt record")
+	b = readMemoryBatch(t, h, "50")
+	if b == nil || len(b.Entries) != 1 || b.Entries[0].Content != "third kayak" {
+		t.Fatalf("entry after a corrupt line: %+v", b)
+	}
+	found := h.search(withMemoryCaller(context.Background(), "main"), map[string]string{"query": "kayak"})
+	if found.IsError || !strings.Contains(found.Text, "third kayak") {
+		t.Fatalf("search after a corrupt line: %+v", found)
 	}
 }
 
