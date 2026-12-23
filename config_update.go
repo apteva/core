@@ -27,6 +27,8 @@ type configUpdate struct {
 		Memory  bool `json:"memory,omitempty"`
 		Threads bool `json:"threads,omitempty"`
 	} `json:"reset,omitempty"`
+
+	staged *stagedMCPSet // connections made for MCPServers, see putMCPServers
 }
 
 type configUpdateKey struct{}

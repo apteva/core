@@ -211,6 +211,9 @@ func (a *APIServer) status(w http.ResponseWriter, r *http.Request) {
 	if archive, err := archiveStatus(filepath.Join(historyDir, toolResultArchiveDir)); err == nil {
 		body["tool_archive"] = archive
 	}
+	if missing := a.thinker.missingMCPStatus(); len(missing) > 0 {
+		body["mcp_unavailable"] = missing
+	}
 	// Providers skipped because their credentials or account were rejected.
 	if health := a.thinker.statusPool().ProviderHealth(); len(health) > 0 {
 		body["provider_health"] = health
@@ -1330,6 +1333,10 @@ func (a *APIServer) config(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"status": "updated"})
 			return
 		}
+		if body.MCPServers != nil {
+			a.putMCPServers(w, r, body)
+			return
+		}
 		r = r.WithContext(context.WithValue(r.Context(), configUpdateKey{}, body))
 		if err := a.thinker.mutateRuntime(func() error { a.configNow(w, r); return nil }); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
@@ -1483,29 +1490,26 @@ func (a *APIServer) configNow(w http.ResponseWriter, r *http.Request) {
 		toolsChanged := false
 		refreshReason := "directive_reloaded"
 		if body.MCPServers != nil {
-			commitErr = a.reconcileMCPTransaction(body.MCPServers, commit, func(changed bool, reason string) {
+			finalize := func(changed bool, reason string) {
 				toolsChanged = changed
 				if changed {
 					refreshReason = reason
 				}
-			})
+			}
+			if body.staged != nil {
+				commitErr = a.thinker.commitMCP(body.MCPServers, body.staged, commit, finalize)
+			} else {
+				commitErr = a.reconcileMCPTransaction(body.MCPServers, commit, finalize)
+			}
 		} else {
 			commitErr = commit(nil)
 		}
 		if commitErr != nil {
-			// Name the connections that failed so the caller can tell whose
-			// failure it is before it restarts anything.
-			var replacementErr *MCPReplacementError
-			if errors.As(commitErr, &replacementErr) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusInternalServerError)
-				json.NewEncoder(w).Encode(map[string]any{
-					"error":              "apply configuration: " + commitErr.Error(),
-					"failed_mcp_servers": replacementErr.Failed,
-				})
+			if errors.Is(commitErr, errMCPPlanChanged) && body.staged != nil {
+				body.staged.stale = true // putMCPServers connects again and answers
 				return
 			}
-			http.Error(w, "apply configuration: "+commitErr.Error(), http.StatusInternalServerError)
+			writeConfigApplyError(w, commitErr)
 			return
 		}
 		if providerChanged {
@@ -1624,6 +1628,22 @@ func (a *APIServer) reconcileMCP(desired []MCPServerConfig) error {
 	return a.reconcileMCPTransaction(desired, func(next []MCPServerConfig) error {
 		return a.thinker.config.update(func() { a.thinker.config.MCPServers = next })
 	})
+}
+
+func writeConfigApplyError(w http.ResponseWriter, err error) {
+	// Name the connections that failed so the caller can tell whose
+	// failure it is before it restarts anything.
+	var replacementErr *MCPReplacementError
+	if errors.As(err, &replacementErr) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]any{
+			"error":              "apply configuration: " + err.Error(),
+			"failed_mcp_servers": replacementErr.Failed,
+		})
+		return
+	}
+	http.Error(w, "apply configuration: "+err.Error(), http.StatusInternalServerError)
 }
 
 // decodeOptionalJSON decodes a request body that may be absent. A chunked

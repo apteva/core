@@ -84,6 +84,7 @@ func (t *Thinker) queueRuntimeMutationCommand(command runtimeMutation) (<-chan e
 func (t *Thinker) beginRuntime() {
 	if t.threadID == "main" {
 		t.startParentReportRetry()
+		t.trackMissingMCP(nil)
 	}
 	t.mutationMu.Lock()
 	defer t.mutationMu.Unlock()

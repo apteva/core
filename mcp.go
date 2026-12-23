@@ -225,9 +225,12 @@ type MCPServer struct {
 	pending map[int64]chan jsonRPCResponse
 	pendMu  sync.Mutex
 	deadErr error
+	reap    sync.Once
 }
 
-func connectMCP(cfg MCPServerConfig) (*MCPServer, error) {
+// connectMCPContext starts a server process and initializes it within ctx. The
+// process outlives ctx.
+func connectMCPContext(ctx context.Context, cfg MCPServerConfig) (*MCPServer, error) {
 	cmd := exec.Command(cfg.Command, cfg.Args...)
 
 	// Set environment
@@ -263,7 +266,7 @@ func connectMCP(cfg MCPServerConfig) (*MCPServer, error) {
 	go srv.readLoop()
 
 	// Initialize
-	_, err = srv.call("initialize", map[string]any{
+	_, err = srv.callContext(ctx, "initialize", map[string]any{
 		"protocolVersion": "2024-11-05",
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]string{
@@ -272,7 +275,7 @@ func connectMCP(cfg MCPServerConfig) (*MCPServer, error) {
 		},
 	})
 	if err != nil {
-		cmd.Process.Kill()
+		srv.Close()
 		return nil, fmt.Errorf("initialize: %w", err)
 	}
 
@@ -318,6 +321,13 @@ func (s *MCPServer) failPending(err error) {
 	}
 }
 
+// dead returns why the connection ended, or nil while it is usable.
+func (s *MCPServer) dead() error {
+	s.pendMu.Lock()
+	defer s.pendMu.Unlock()
+	return s.deadErr
+}
+
 func (s *MCPServer) call(method string, params any) (json.RawMessage, error) {
 	return s.callContext(context.Background(), method, params)
 }
@@ -328,6 +338,10 @@ func (s *MCPServer) callContext(ctx context.Context, method string, params any) 
 		defer cancel()
 	}
 	id := s.nextID.Add(1)
+	data, err := json.Marshal(jsonRPCRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params})
+	if err != nil {
+		return nil, fmt.Errorf("encode %s: %w", method, err)
+	}
 
 	ch := make(chan jsonRPCResponse, 1)
 	s.pendMu.Lock()
@@ -338,38 +352,43 @@ func (s *MCPServer) callContext(ctx context.Context, method string, params any) 
 	}
 	s.pending[id] = ch
 	s.pendMu.Unlock()
-
-	req := jsonRPCRequest{
-		JSONRPC: "2.0",
-		ID:      id,
-		Method:  method,
-		Params:  params,
-	}
-
-	writeDone := make(chan error, 1)
-	go func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if ctx.Err() != nil {
-			writeDone <- ctx.Err()
-			return
-		}
-		data, _ := json.Marshal(req)
-		_, err := fmt.Fprintf(s.stdin, "%s\n", data)
-		writeDone <- err
-	}()
-	var err error
-	select {
-	case err = <-writeDone:
-	case <-ctx.Done():
-		s.Close()
-		return nil, ctx.Err()
-	}
-
-	if err != nil {
+	forget := func() {
 		s.pendMu.Lock()
 		delete(s.pending, id)
 		s.pendMu.Unlock()
+	}
+
+	writeDone := make(chan error, 1)
+	var claimed atomic.Bool // by the writer when it starts, or by the caller giving up first
+	go func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !claimed.CompareAndSwap(false, true) {
+			return
+		}
+		_, err := fmt.Fprintf(s.stdin, "%s\n", data)
+		writeDone <- err
+	}()
+	select {
+	case err = <-writeDone:
+	case <-ctx.Done():
+		if claimed.CompareAndSwap(false, true) {
+			// Still waiting for another call's write: nothing of this one was
+			// sent, so the connection is as good as before.
+			forget()
+			return nil, ctx.Err()
+		}
+		select {
+		case err = <-writeDone: // sent after all; the wait below ends at once
+		default:
+			// A request cut off halfway cannot be repaired.
+			s.Close()
+			return nil, ctx.Err()
+		}
+	}
+
+	if err != nil {
+		forget()
 		return nil, fmt.Errorf("write: %w", err)
 	}
 
@@ -380,9 +399,7 @@ func (s *MCPServer) callContext(ctx context.Context, method string, params any) 
 		}
 		return resp.Result, nil
 	case <-ctx.Done():
-		s.pendMu.Lock()
-		delete(s.pending, id)
-		s.pendMu.Unlock()
+		forget()
 		return nil, fmt.Errorf("MCP call timed out: %w", ctx.Err())
 	}
 }
@@ -405,7 +422,13 @@ func (s *MCPServer) notify(method string, params any) {
 
 // ListTools calls tools/list on the MCP server
 func (s *MCPServer) ListTools() ([]mcpToolDef, error) {
-	return listAllMCPTools(s.call)
+	return s.ListToolsContext(context.Background())
+}
+
+func (s *MCPServer) ListToolsContext(ctx context.Context) ([]mcpToolDef, error) {
+	return listAllMCPTools(func(method string, params any) (json.RawMessage, error) {
+		return s.callContext(ctx, method, params)
+	})
 }
 
 // CallTool invokes a tool on the MCP server
@@ -441,10 +464,12 @@ func (s *MCPServer) Close() {
 	if s.stdin != nil {
 		_ = s.stdin.Close()
 	}
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-		_ = s.cmd.Wait()
-	}
+	s.reap.Do(func() {
+		if s.cmd != nil && s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+			_ = s.cmd.Wait()
+		}
+	})
 }
 
 // mcpProxyHandler returns a tool handler that proxies calls to an MCP
@@ -579,134 +604,4 @@ func buildMCPSyntax(name string, schema map[string]any) string {
 		return fmt.Sprintf("[[%s]]", name)
 	}
 	return fmt.Sprintf("[[%s %s]]", name, strings.Join(parts, " "))
-}
-
-// connectAnyMCP connects to an MCP server using the appropriate transport.
-func connectAnyMCP(cfg MCPServerConfig) (MCPConn, error) {
-	if cfg.Transport == "http" || cfg.URL != "" {
-		return connectMCPHTTP(cfg.Name, cfg.URL)
-	}
-	return connectMCP(cfg)
-}
-
-// connectAnyMCPWithRetry wraps connectAnyMCP with a bounded retry
-// schedule. Defense in depth against transient startup races: when
-// apteva-server restarts both the agent and the app sidecars, the
-// agent can boot a fraction of a second before the app MCP proxy is
-// ready. Without this, that race silently drops the MCP server from
-// the agent's connected list for the rest of the process lifetime.
-//
-// Retry budget: 4 attempts at 0s, 1s, 2s, 4s — total ~7s wait worst
-// case, which is well under any reasonable user-perceivable boot
-// pause and well over the 0.1–0.5s window where transient failures
-// typically resolve. A genuinely broken URL still fails fast on the
-// final attempt.
-func connectAnyMCPWithRetry(cfg MCPServerConfig) (MCPConn, error) {
-	delays := []time.Duration{0, time.Second, 2 * time.Second, 4 * time.Second}
-	var lastErr error
-	for i, d := range delays {
-		if d > 0 {
-			time.Sleep(d)
-		}
-		srv, err := connectAnyMCP(cfg)
-		if err == nil {
-			if i > 0 {
-				fmt.Fprintf(os.Stderr, "MCP %s: connected on attempt %d/%d\n", cfg.Name, i+1, len(delays))
-			}
-			return srv, nil
-		}
-		lastErr = err
-		fmt.Fprintf(os.Stderr, "MCP %s: attempt %d/%d failed: %v\n", cfg.Name, i+1, len(delays), err)
-	}
-	return nil, lastErr
-}
-
-// connectAndRegisterMCP connects to MCP servers from config and
-// registers tools into the registry and (if non-nil) the index. Every
-// MCP tool is registered with MCP=true so it stays hidden from the
-// per-turn provider tool list until a thread explicitly activates it
-// via search_tools or spawn-time MCPNames preload. The index supplies
-// the searchable surface for those activations.
-//
-// If blobs is non-nil, every registered tool is wrapped so that binary
-// arguments and results flow through the blob store (see
-// mcpProxyHandler). Pass nil for blobs to register plain proxies.
-func connectAndRegisterMCP(configs []MCPServerConfig, registry *ToolRegistry, index *ToolIndex, blobs *BlobStore) []MCPConn {
-	return connectAndRegisterMCPWith(configs, registry, index, blobs, connectAnyMCPWithRetry)
-}
-
-// connectAndRegisterMCPWith is connectAndRegisterMCP with the connect step
-// supplied, so a caller can choose a single attempt instead of the retry
-// budget.
-func connectAndRegisterMCPWith(configs []MCPServerConfig, registry *ToolRegistry, index *ToolIndex, blobs *BlobStore, connect func(MCPServerConfig) (MCPConn, error)) []MCPConn {
-	var servers []MCPConn
-	for _, cfg := range configs {
-		srv, err := connect(cfg)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "MCP %s: %v\n", cfg.Name, err)
-			continue
-		}
-
-		tools, err := srv.ListTools()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "MCP %s tools: %v\n", cfg.Name, err)
-			srv.Close()
-			continue
-		}
-
-		var registered []mcpToolDef
-		for _, tool := range tools {
-			// Prefix with server name to avoid collisions
-			fullName := cfg.Name + "_" + tool.Name
-			syntax := buildMCPSyntax(fullName, tool.InputSchema)
-
-			if !registry.Register(&ToolDef{
-				Name:           fullName,
-				MCPLocalName:   tool.Name,
-				Description:    fmt.Sprintf("[%s] %s", cfg.Name, tool.Description),
-				Syntax:         syntax,
-				Rules:          fmt.Sprintf("Provided by MCP server '%s'.", cfg.Name),
-				Handler:        mcpProxyHandler(srv, tool.Name, tool.InputSchema, blobs),
-				HandlerContext: mcpProxyHandlerContext(srv, tool.Name, tool.InputSchema, blobs),
-				InputSchema:    tool.InputSchema,
-				MCP:            true, // hidden until activated; old MainAccess flag is gone
-				MCPServer:      cfg.Name,
-				MCPApp:         cfg.URL != "" && isAptevaAppMCPURL(cfg.URL),
-				WakeOnResult: normalizeWakeOnResultPolicy(
-					func() any {
-						if tool.Meta == nil {
-							return nil
-						}
-						return tool.Meta[wakeOnResultMetaKey]
-					}(),
-				),
-			}) {
-				continue
-			}
-			registered = append(registered, tool)
-		}
-
-		// Mirror into the searchable index. Done after registry.Register
-		// so the index's "this tool exists" claim is always consistent
-		// with what the registry can actually dispatch.
-		if index != nil {
-			index.Add(cfg.Name, registered, cfg.NoSpawn, cfg.ToolLoading)
-			for alias, rawName := range cfg.ToolAliases {
-				if err := index.RegisterAlias(alias, cfg.Name+"_"+rawName); err != nil {
-					logMsg("MCP", err.Error())
-				}
-			}
-		}
-
-		servers = append(servers, srv)
-		fmt.Fprintf(os.Stderr, "MCP %s (%s): %d tools registered\n", cfg.Name, cfg.transport(), len(tools))
-	}
-	return servers
-}
-
-func (c MCPServerConfig) transport() string {
-	if c.Transport == "http" || c.URL != "" {
-		return "http"
-	}
-	return "stdio"
 }
