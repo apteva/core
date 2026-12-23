@@ -61,6 +61,10 @@ recovery instead of an unchanged transient retry or immediate fallback:
    insufficient for call-ID lookup.
    Consumed event IDs survive the checkpoint. Session revisions invalidate
    obsolete background summaries without waiting for their model calls.
+   Earlier summaries, and entries from before the live conversation, stay in
+   the rewritten journal: this recovery did not summarize them. An empty
+   `_compacted` entry marks where the live conversation begins, and a restart
+   loads messages from after it.
 
 Live Venice coverage (uses synthetic history and a deliberately smaller Core
 budget to force both recovery paths against the real model):
