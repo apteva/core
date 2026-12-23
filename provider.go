@@ -272,6 +272,7 @@ type ToolResult struct {
 	SHA256             string             `json:"sha256,omitempty"`
 	ArchiveRef         string             `json:"archive_ref,omitempty"`
 	ContentIsPreview   bool               `json:"content_is_preview,omitempty"`
+	NotArchived        bool               `json:"not_archived,omitempty"` // the archive was full; Content is all that was kept
 }
 
 // BuiltinTool defines a provider-side tool (executed by the LLM provider, not by us).

@@ -19,16 +19,13 @@ const memoryEmbeddingPause = 30 * time.Second
 
 var errEmbeddingPaused = errors.New("embedding backend cooling down")
 
-// embedGuarded is the one way memory code reaches the embedding backend. While
+// embedGuarded embeds text for a caller that waits for the result. While
 // the backend is paused after a failure it returns at once, so a writer never
 // waits on a backend that is known to be down. A call the caller cancelled and
 // an input the backend refused say nothing about the backend's health and do
 // not start a pause.
 func (ms *MemoryStore) embedGuarded(ctx context.Context, text string) ([]float64, error) {
-	ms.embeddingMu.Lock()
-	paused := time.Now().Before(ms.embeddingRetryAt)
-	ms.embeddingMu.Unlock()
-	if paused {
+	if ms.embeddingPaused() {
 		return nil, errEmbeddingPaused
 	}
 	embedding, err := ms.embed(ctx, text)
@@ -39,6 +36,22 @@ func (ms *MemoryStore) embedGuarded(ctx context.Context, text string) ([]float64
 			ms.embeddingRetryAt = time.Now().Add(memoryEmbeddingPause)
 			ms.embeddingMu.Unlock()
 		}
+		return nil, err
+	}
+	ms.embeddingDim.Store(int64(len(embedding)))
+	return embedding, nil
+}
+
+// embedInBackground is embedGuarded for writers nobody waits for. It respects
+// the pause but does not start one: these writers offer the same texts again
+// later, and one text a backend always fails on would otherwise keep recall on
+// word matching.
+func (ms *MemoryStore) embedInBackground(ctx context.Context, text string) ([]float64, error) {
+	if ms.embeddingPaused() {
+		return nil, errEmbeddingPaused
+	}
+	embedding, err := ms.embed(ctx, text)
+	if err != nil {
 		return nil, err
 	}
 	ms.embeddingDim.Store(int64(len(embedding)))
@@ -62,6 +75,50 @@ func (ms *MemoryStore) recordEmbedding(ctx context.Context, content string) []fl
 		return nil
 	}
 	return embedding
+}
+
+// embeddingRetry is when the backfill may try a record again.
+type embeddingRetry struct {
+	failures int
+	after    time.Time
+}
+
+const (
+	// A record that failed waits this long, doubled per failure up to the
+	// maximum, so records behind it get their turn.
+	memoryBackfillRetryMin = 2 * time.Minute
+	memoryBackfillRetryMax = time.Hour
+	// This many failures in a row mean the backend, not the records.
+	memoryBackfillMaxFailures = 3
+)
+
+func (ms *MemoryStore) backfillDue(id string) bool {
+	ms.embeddingMu.Lock()
+	defer ms.embeddingMu.Unlock()
+	return !time.Now().Before(ms.embeddingRetry[id].after)
+}
+
+func (ms *MemoryStore) noteBackfill(id string, failed bool) {
+	ms.embeddingMu.Lock()
+	defer ms.embeddingMu.Unlock()
+	if !failed {
+		delete(ms.embeddingRetry, id)
+		return
+	}
+	if ms.embeddingRetry == nil {
+		ms.embeddingRetry = map[string]embeddingRetry{}
+	}
+	entry := ms.embeddingRetry[id]
+	wait := memoryBackfillRetryMin << min(entry.failures, 5)
+	entry.failures++
+	entry.after = time.Now().Add(min(wait, memoryBackfillRetryMax))
+	ms.embeddingRetry[id] = entry
+}
+
+func (ms *MemoryStore) embeddingPaused() bool {
+	ms.embeddingMu.Lock()
+	defer ms.embeddingMu.Unlock()
+	return time.Now().Before(ms.embeddingRetryAt)
 }
 
 func (ms *MemoryStore) markUnembeddable(content string) {
@@ -138,8 +195,11 @@ func (ms *MemoryStore) MissingEmbeddings() int {
 // backfillEmbeddings embeds up to limit active records that have no usable
 // vector and returns how many it repaired. A repaired record is appended
 // again under its own id with the vector added; nothing else about it
-// changes. The pass stops at the first backend failure and skips content the
-// backend refused earlier in this process.
+// changes. The pass skips content the backend refused earlier in this process.
+//
+// Some backends answer an input they cannot take with a server error, so one
+// failure says little about the backend: the record waits for a later pass and
+// the next one is tried. Such failures do not start the pause recall shares.
 func (ms *MemoryStore) backfillEmbeddings(ctx context.Context, limit int) (int, error) {
 	if !ms.useEmbeddings() {
 		return 0, nil
@@ -152,18 +212,22 @@ func (ms *MemoryStore) backfillEmbeddings(ctx context.Context, limit int) (int, 
 		}
 	}
 	ms.mu.RUnlock()
-	repaired := 0
+	repaired, failures := 0, 0
+	var failure error
 	for _, rec := range stale {
 		if repaired >= limit {
 			break
 		}
-		if ms.isUnembeddable(rec.Content) {
+		if ms.isUnembeddable(rec.Content) || !ms.backfillDue(rec.ID) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return repaired, err
 		}
-		embedding, err := ms.embedGuarded(ctx, rec.Content)
+		embedding, err := ms.embedInBackground(ctx, rec.Content)
+		if errors.Is(err, errEmbeddingPaused) {
+			return repaired, err
+		}
 		if err != nil {
 			var refusal *embeddingRefusal
 			if errors.As(err, &refusal) {
@@ -171,8 +235,18 @@ func (ms *MemoryStore) backfillEmbeddings(ctx context.Context, limit int) (int, 
 				logMsg("MEMORY", fmt.Sprintf("record %s cannot be embedded: %v", rec.ID, err))
 				continue
 			}
-			return repaired, err
+			if ctx.Err() != nil {
+				return repaired, err
+			}
+			ms.noteBackfill(rec.ID, true)
+			failure = err
+			if failures++; failures >= memoryBackfillMaxFailures {
+				return repaired, err
+			}
+			continue
 		}
+		failures = 0
+		ms.noteBackfill(rec.ID, false)
 		ms.mu.Lock()
 		current, ok := ms.active[rec.ID]
 		if ok && current.Content == rec.Content && ms.embeddingStaleLocked(current) {
@@ -185,5 +259,5 @@ func (ms *MemoryStore) backfillEmbeddings(ctx context.Context, limit int) (int, 
 		}
 		ms.mu.Unlock()
 	}
-	return repaired, nil
+	return repaired, failure
 }

@@ -266,6 +266,7 @@ func (c *Config) restore(data []byte) {
 	if err := json.Unmarshal(data, &restored); err != nil {
 		return
 	}
+	c.ParentReports = restored.ParentReports
 	c.AutomaticToolLoading = restored.AutomaticToolLoading
 	c.RuntimeSequence = restored.RuntimeSequence
 	c.Directive = restored.Directive

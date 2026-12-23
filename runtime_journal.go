@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -133,34 +132,32 @@ func (c *Config) loadRuntimeJournalLocked() error {
 		return err
 	}
 	defer f.Close()
-	scan := bufio.NewScanner(f)
-	scan.Buffer(make([]byte, 64<<10), 32<<20)
+	// A line is as long as the pending inbox it carries, so it has no limit here.
 	var offset int64
-	for scan.Scan() {
-		line := scan.Bytes()
+	torn := false
+	err = readJournalLines(f, 0, func(line []byte, _, complete bool) (bool, error) {
+		if torn {
+			return false, fmt.Errorf("corrupt interior runtime journal record")
+		}
 		var d runtimeDelta
 		if err := json.Unmarshal(line, &d); err != nil { // Only a torn final append is recoverable.
-			if scan.Scan() {
-				return fmt.Errorf("corrupt interior runtime journal record")
-			}
-			if err := scan.Err(); err != nil {
-				return err
-			}
-			return os.Truncate(c.path+".runtime.jsonl", offset)
+			torn = true
+			return true, nil
 		}
 		offset += int64(len(line) + 1)
 		if d.Sequence <= c.RuntimeSequence {
-			continue
+			return true, nil
 		}
 		if d.Sequence != c.RuntimeSequence+1 {
-			return fmt.Errorf("runtime journal sequence gap")
+			return false, fmt.Errorf("runtime journal sequence gap")
 		}
-		if err := c.applyRuntimeDeltaLocked(d); err != nil {
-			return err
-		}
-	}
-	if err := scan.Err(); err != nil {
+		return true, c.applyRuntimeDeltaLocked(d)
+	})
+	if err != nil {
 		return err
+	}
+	if torn {
+		return os.Truncate(c.path+".runtime.jsonl", offset)
 	}
 	// A crash can leave a complete JSON record without its final newline.
 	// Keep the committed record, but restore the separator before another append.
@@ -185,6 +182,11 @@ func (c *Config) loadRuntimeJournalLocked() error {
 	}
 	return nil
 }
+
+// Each delta repeats the whole pending inbox, so a few large events can fill
+// the journal long before the next regular snapshot.
+const runtimeJournalSnapshotBytes = 64 << 20
+
 func (c *Config) updateRuntime(fn func()) error {
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
@@ -244,6 +246,7 @@ func (c *Config) updateRuntime(fn func()) error {
 			d.OutboxOrder = append(d.OutboxOrder, v.ID)
 		}
 	}
+	var journalBytes int64
 	if c.path != "" {
 		data, err := json.Marshal(d)
 		if err != nil {
@@ -292,9 +295,10 @@ func (c *Config) updateRuntime(fn func()) error {
 			rollback()
 			return err
 		}
+		journalBytes = info.Size() + int64(len(data))
 	}
 	c.RuntimeSequence = d.Sequence
-	if c.path != "" && c.RuntimeSequence%256 == 0 {
+	if c.path != "" && (c.RuntimeSequence%256 == 0 || journalBytes > runtimeJournalSnapshotBytes) {
 		snapshot, err := json.MarshalIndent(c, "", "  ")
 		if err == nil {
 			err = atomicWriteFile(c.path, snapshot, 0600)

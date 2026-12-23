@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -207,11 +209,26 @@ func (a *APIServer) status(w http.ResponseWriter, r *http.Request) {
 	if status.ProviderUnavailable != nil {
 		body["provider_unavailable"] = status.ProviderUnavailable
 	}
+	if archive, err := archiveStatus(filepath.Join(historyDir, toolResultArchiveDir)); err == nil {
+		body["tool_archive"] = archive
+	}
+	if missing := a.thinker.missingMCPStatus(); len(missing) > 0 {
+		body["mcp_unavailable"] = missing
+	}
 	// Providers skipped because their credentials or account were rejected.
-	if health := a.thinker.pool.ProviderHealth(); len(health) > 0 {
+	if health := a.thinker.statusPool().ProviderHealth(); len(health) > 0 {
 		body["provider_health"] = health
 	}
 	writeJSON(w, body)
+}
+
+// statusPool returns the pool published with the runtime status. The loop
+// replaces t.pool on a configuration change, so handlers must not read it.
+func (t *Thinker) statusPool() *ProviderPool {
+	if value := t.runtimeStatus.Load(); value != nil {
+		return value.(thinkerRuntimeStatus).pool
+	}
+	return t.pool // nothing published yet: the loop has not started
 }
 
 type threadJSON struct {
@@ -508,11 +525,9 @@ func (a *APIServer) updateThread(w http.ResponseWriter, r *http.Request, id stri
 		Events          []apiThreadEventRequest `json:"events,omitempty"`
 		RestartRealtime bool                    `json:"restart_realtime,omitempty"`
 	}
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
-			return
-		}
+	if err := decodeOptionalJSON(r, &body); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
 	}
 	// A directive built from main stays tied to main: Core recomputes it when
 	// main's directive changes. An explicit directive is the caller's own text
@@ -784,11 +799,9 @@ func (a *APIServer) spawnThread(w http.ResponseWriter, r *http.Request, id strin
 		TurnDetection              RealtimeTurnDetectionConfig `json:"turn_detection,omitempty"`
 		ContinueToolsFrom          string                      `json:"continue_tools_from,omitempty"`
 	}
-	if r.ContentLength > 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
-			return
-		}
+	if err := decodeOptionalJSON(r, &body); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
 	}
 	normalizedEvents, err := normalizeAPIThreadEvents(body.Events)
 	if err != nil {
@@ -1321,6 +1334,10 @@ func (a *APIServer) config(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]any{"status": "updated"})
 			return
 		}
+		if body.MCPServers != nil {
+			a.putMCPServers(w, r, body)
+			return
+		}
 		r = r.WithContext(context.WithValue(r.Context(), configUpdateKey{}, body))
 		if err := a.thinker.mutateRuntime(func() error { a.configNow(w, r); return nil }); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
@@ -1474,29 +1491,26 @@ func (a *APIServer) configNow(w http.ResponseWriter, r *http.Request) {
 		toolsChanged := false
 		refreshReason := "directive_reloaded"
 		if body.MCPServers != nil {
-			commitErr = a.reconcileMCPTransaction(body.MCPServers, commit, func(changed bool, reason string) {
+			finalize := func(changed bool, reason string) {
 				toolsChanged = changed
 				if changed {
 					refreshReason = reason
 				}
-			})
+			}
+			if body.staged != nil {
+				commitErr = a.thinker.commitMCP(body.MCPServers, body.staged, commit, finalize)
+			} else {
+				commitErr = a.reconcileMCPTransaction(body.MCPServers, commit, finalize)
+			}
 		} else {
 			commitErr = commit(nil)
 		}
 		if commitErr != nil {
-			// Name the connections that failed so the caller can tell whose
-			// failure it is before it restarts anything.
-			var replacementErr *MCPReplacementError
-			if errors.As(commitErr, &replacementErr) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusInternalServerError)
-				json.NewEncoder(w).Encode(map[string]any{
-					"error":              "apply configuration: " + commitErr.Error(),
-					"failed_mcp_servers": replacementErr.Failed,
-				})
+			if errors.Is(commitErr, errMCPPlanChanged) && body.staged != nil {
+				body.staged.stale = true // putMCPServers connects again and answers
 				return
 			}
-			http.Error(w, "apply configuration: "+commitErr.Error(), http.StatusInternalServerError)
+			writeConfigApplyError(w, commitErr)
 			return
 		}
 		if providerChanged {
@@ -1561,6 +1575,7 @@ func (a *APIServer) configNow(w http.ResponseWriter, r *http.Request) {
 					http.Error(w, "remove agent history: "+err.Error(), http.StatusInternalServerError)
 					return
 				}
+				forgetArchive(filepath.Join(historyDir, toolResultArchiveDir))
 				if err := os.MkdirAll(historyDir, 0700); err != nil {
 					http.Error(w, "recreate agent history: "+err.Error(), http.StatusInternalServerError)
 					return
@@ -1614,6 +1629,35 @@ func (a *APIServer) reconcileMCP(desired []MCPServerConfig) error {
 	return a.reconcileMCPTransaction(desired, func(next []MCPServerConfig) error {
 		return a.thinker.config.update(func() { a.thinker.config.MCPServers = next })
 	})
+}
+
+func writeConfigApplyError(w http.ResponseWriter, err error) {
+	// Name the connections that failed so the caller can tell whose
+	// failure it is before it restarts anything.
+	var replacementErr *MCPReplacementError
+	if errors.As(err, &replacementErr) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusInternalServerError)
+		json.NewEncoder(w).Encode(map[string]any{
+			"error":              "apply configuration: " + err.Error(),
+			"failed_mcp_servers": replacementErr.Failed,
+		})
+		return
+	}
+	http.Error(w, "apply configuration: "+err.Error(), http.StatusInternalServerError)
+}
+
+// decodeOptionalJSON decodes a request body that may be absent. A chunked
+// request has no Content-Length, so only the body itself says whether it is
+// empty.
+func decodeOptionalJSON(r *http.Request, v any) error {
+	if r.Body == nil {
+		return nil
+	}
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -1802,8 +1846,9 @@ func (a *APIServer) memoryItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	idxStr := rest
-	var idx int
-	if _, err := fmt.Sscanf(idxStr, "%d", &idx); err != nil {
+	// The whole segment must be a number: record ids start with digits too.
+	idx, err := strconv.Atoi(idxStr)
+	if err != nil {
 		http.Error(w, "invalid index", http.StatusBadRequest)
 		return
 	}

@@ -50,7 +50,8 @@ type Telemetry struct {
 	seq              int64
 	quit             chan struct{}
 	stopOnce         sync.Once
-	durableDir       string // crash-safe terminal receipts awaiting server acknowledgement
+	forwarders       sync.WaitGroup // the two forward loops; Stop waits for their last send
+	durableDir       string         // crash-safe terminal receipts awaiting server acknowledgement
 	durablePaths     map[string]string
 
 	// dropCount tracks live-forward events dropped because forwardCh was
@@ -106,8 +107,8 @@ func NewTelemetry() *Telemetry {
 	if t.telemetryURL != "" || t.telemetryLiveURL != "" {
 		logMsg("TELEMETRY", fmt.Sprintf("telemetry URLs configured: stored=%s live=%s instanceID=%d",
 			t.telemetryURL, t.telemetryLiveURL, t.instanceID))
-		go t.forwardLoop()
-		go t.liveForwardLoop()
+		t.forwarders.Go(t.forwardLoop)
+		t.forwarders.Go(t.liveForwardLoop)
 	} else {
 		logMsg("TELEMETRY", "no TELEMETRY_URL/TELEMETRY_LIVE_URL set — forwarding disabled")
 	}
@@ -115,12 +116,63 @@ func NewTelemetry() *Telemetry {
 	return t
 }
 
+// telemetryStopTimeout bounds the last send at shutdown.
+const telemetryStopTimeout = 2 * time.Second
+
+// Stop ends forwarding. The loops send what was emitted since their last batch
+// first, for at most telemetryStopTimeout when the server does not answer.
 func (t *Telemetry) Stop() {
 	t.stopOnce.Do(func() {
 		if t.quit != nil {
 			close(t.quit)
 		}
+		done := make(chan struct{})
+		go func() {
+			t.forwarders.Wait()
+			close(done)
+		}()
+		timer := time.NewTimer(telemetryStopTimeout + 500*time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
 	})
+}
+
+// drainLive adds what is still queued to the last live batch and sends it once.
+func (t *Telemetry) drainLive(batch []TelemetryEvent) {
+	for {
+		select {
+		case ev := <-t.forwardCh:
+			batch = append(batch, ev)
+			continue
+		default:
+		}
+		if len(batch) > 0 && t.telemetryLiveURL != "" {
+			t.forwardLive(batch)
+		}
+		return
+	}
+}
+
+// sendRemaining makes one last attempt for the stored events after lastSent.
+func (t *Telemetry) sendRemaining(lastSent int) {
+	if t.telemetryURL == "" {
+		return
+	}
+	events, _ := t.StoredEvents(lastSent)
+	events = t.includePendingDurableEvents(events)
+	if len(events) == 0 {
+		return
+	}
+	body, err := json.Marshal(events)
+	if err != nil {
+		return
+	}
+	if t.postBatch(&http.Client{Timeout: telemetryStopTimeout}, body) {
+		t.acknowledgeDurableEvents(events)
+	}
 }
 
 // generateID returns a monotonically-increasing unique event id.
@@ -396,7 +448,7 @@ func (t *Telemetry) liveForwardLoop() {
 						default:
 						}
 					}
-					t.forwardLive(batch)
+					t.drainLive(batch)
 					return
 				}
 			}
@@ -408,6 +460,7 @@ func (t *Telemetry) liveForwardLoop() {
 			}
 			t.forwardLiveWithRetry(batch)
 		case <-t.quit:
+			t.drainLive(nil)
 			return
 		}
 	}
@@ -585,6 +638,7 @@ func (t *Telemetry) forwardLoop() {
 			timer.Reset(next)
 
 		case <-t.quit:
+			t.sendRemaining(lastSent)
 			return
 		}
 	}

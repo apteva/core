@@ -764,6 +764,7 @@ type APIEvent struct {
 type ToolHandler func(t *Thinker, calls []toolCall, consumed []string) (replies []string, toolNames []string, results []ToolResult)
 
 type Thinker struct {
+	mcpRecovery             mcpRecovery
 	catalogSnapshotMu       sync.Mutex
 	catalogSnapshotRevision uint64
 	catalogSnapshotHash     string
@@ -1175,6 +1176,7 @@ func (t *Thinker) releaseToolSlot() {
 }
 
 type thinkerRuntimeStatus struct {
+	pool                *ProviderPool // see statusPool
 	RealtimeProviders   []RealtimeProviderInfo
 	Iteration           int
 	Rate                ThinkRate
@@ -1244,6 +1246,7 @@ func (t *Thinker) publishRuntimeStatus() {
 		mcpNames = append(mcpNames, server.GetName())
 	}
 	t.runtimeStatus.Store(thinkerRuntimeStatus{
+		pool:                t.pool,
 		RealtimeProviders:   realtimeProviders,
 		Iteration:           t.iteration,
 		Rate:                t.rate,
@@ -2396,6 +2399,7 @@ func mainToolHandler(t *Thinker) ToolHandler {
 						return
 					}
 					t.mcpServers = append(t.mcpServers, srv)
+					t.trackMissingMCP(nil)
 					for _, tool := range tools {
 						fullName := name + "_" + tool.Name
 						syntax := buildMCPSyntax(fullName, tool.InputSchema)

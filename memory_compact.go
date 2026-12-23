@@ -11,20 +11,106 @@ import (
 // so every replaced or dropped record, with its content and embedding, would
 // otherwise stay in the file and in memory for the life of the agent.
 //
-// A compacted journal holds the forget markers and the active records, nothing
-// else. Forget markers are privacy policy and are never removed. An active
+// A compacted journal holds the forget markers, the ids described below and the
+// active records, nothing else. Forget markers are privacy policy and are never
+// removed. An active
 // record that ended a chain of replacements keeps the chain's first id in
 // Root, because that id is the one a writer with deterministic ids pushes
 // again; the dead links in between are not needed to find the record.
 //
+// The flush writer and the learner derive a record's id from what it says and
+// save nothing under an id that is already known. That is what keeps a fact a
+// person deleted from coming back when the same words are read again, so those
+// ids outlive the record: a tombstone with the id and no content stays.
+//
 // The new file is written whole, synced and renamed over the old one, so a
-// crash leaves either the old journal or the new one.
+// crash leaves either the old journal or the new one. Lines the loader could
+// not read are first saved to memory.jsonl.unreadable.
+
+// keptDrop reports whether the record is a tombstone written by compaction.
+// Every other writer states a reason.
+func (r MemoryRecord) keptDrop() bool {
+	return r.Tombstone && r.Reason == "" && r.IDTarget != ""
+}
+
+// contentDerivedID reports whether the writer of this record made its id from
+// its content and refuses to write the same id twice.
+func contentDerivedID(r MemoryRecord) bool {
+	origin := memoryRecordOrigin(r)
+	return origin == MemoryOriginFlush || origin == MemoryOriginLearner
+}
+
+func (ms *MemoryStore) unreadablePath() string { return ms.path + ".unreadable" }
+
+// droppedIDsLocked returns the tombstones a compaction keeps.
+func (ms *MemoryStore) droppedIDsLocked() []MemoryRecord {
+	known := map[string]bool{}
+	for id, rec := range ms.active {
+		known[id] = true
+		known[ms.rootLocked(rec)] = true
+	}
+	var kept []MemoryRecord
+	keep := func(id string, rec MemoryRecord) {
+		if id == "" || known[id] {
+			return
+		}
+		known[id] = true
+		kept = append(kept, MemoryRecord{ID: rec.ID, TS: rec.TS, Tombstone: true, IDTarget: id})
+	}
+	for _, rec := range ms.records {
+		if !rec.Tombstone {
+			continue
+		}
+		if rec.keptDrop() {
+			keep(rec.IDTarget, rec)
+			continue
+		}
+		index, held := ms.byID[rec.IDTarget]
+		if !held {
+			continue
+		}
+		dropped := ms.records[index]
+		if ms.forgottenLocked(dropped.Scope) {
+			continue // the forget marker already refuses its thread
+		}
+		// The first record of the chain has the derived id. Once it is
+		// compacted away, only Root still names it.
+		if root := ms.rootLocked(dropped); root != "" {
+			if index, held := ms.byID[root]; held && contentDerivedID(ms.records[index]) || !held && memoryRecordOrigin(dropped) != MemoryOriginAPI {
+				keep(root, rec)
+			}
+		} else if contentDerivedID(dropped) {
+			keep(dropped.ID, rec)
+		}
+	}
+	return kept
+}
+
+// saveUnreadableLocked moves the lines load could not read next to the
+// journal, so rewriting it does not erase them.
+func (ms *MemoryStore) saveUnreadableLocked() error {
+	if len(ms.unreadable) == 0 {
+		return nil
+	}
+	payload := append(bytes.Join(ms.unreadable, []byte("\n")), '\n')
+	if err := appendJournalBytes(ms.unreadablePath(), payload); err != nil {
+		return fmt.Errorf("save unreadable lines: %w", err)
+	}
+	logMsg("MEMORY", fmt.Sprintf("%d unreadable journal lines moved to %s", len(ms.unreadable), ms.unreadablePath()))
+	ms.unreadable = nil
+	return nil
+}
 
 // indexJournalLocked builds the lookups derived from ms.records.
 func (ms *MemoryStore) indexJournalLocked() {
 	ms.roots = map[string]bool{}
 	ms.forgotten = map[string]bool{}
+	ms.keptDrops = 0
 	for _, rec := range ms.records {
+		if rec.keptDrop() {
+			ms.roots[rec.IDTarget] = true
+			ms.keptDrops++
+		}
 		if rec.Root != "" {
 			ms.roots[rec.Root] = true
 		}
@@ -40,7 +126,7 @@ func (ms *MemoryStore) deadCountLocked() int {
 	if ms.forgotten == nil {
 		ms.indexJournalLocked()
 	}
-	return len(ms.records) - len(ms.active) - len(ms.forgotten)
+	return len(ms.records) - len(ms.active) - len(ms.forgotten) - ms.keptDrops
 }
 
 // rootLocked returns the first id of the chain of replacements a record ends,
@@ -91,8 +177,8 @@ func (ms *MemoryStore) compactIfDueLocked() {
 	}
 }
 
-// compactLocked rewrites the journal to the forget markers followed by the
-// active records. What a thread can recall does not change, so no generation
+// compactLocked rewrites the journal to the forget markers, the kept ids and
+// the active records. What a thread can recall does not change, so no generation
 // moves.
 func (ms *MemoryStore) compactLocked() error {
 	// Never rename over something that is not an ordinary journal file.
@@ -109,6 +195,7 @@ func (ms *MemoryStore) compactLocked() error {
 			kept = append(kept, rec)
 		}
 	}
+	kept = append(kept, ms.droppedIDsLocked()...)
 	for _, id := range ms.activeOrder {
 		rec, ok := ms.active[id]
 		if !ok {
@@ -124,6 +211,9 @@ func (ms *MemoryStore) compactLocked() error {
 			return err
 		}
 	}
+	if err := ms.saveUnreadableLocked(); err != nil {
+		return err
+	}
 	if err := atomicWriteFile(ms.path, payload.Bytes(), 0600); err != nil {
 		return err
 	}
@@ -131,7 +221,7 @@ func (ms *MemoryStore) compactLocked() error {
 	ms.byID = make(map[string]int, len(kept))
 	for i, rec := range kept {
 		ms.byID[rec.ID] = i
-		if rec.ForgottenThread == "" {
+		if rec.ForgottenThread == "" && !rec.Tombstone {
 			ms.active[rec.ID] = rec
 		}
 	}
