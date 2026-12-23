@@ -504,15 +504,7 @@ func applyModelOverrides(provider LLMProvider, models map[string]string) {
 
 	switch p := provider.(type) {
 	case *GoogleProvider:
-		if large != "" {
-			p.SetModel(large)
-		}
-		if medium != "" {
-			p.models[ModelMedium] = medium
-		}
-		if small != "" {
-			p.models[ModelSmall] = small
-		}
+		p.setTierModels(large, medium, small)
 	case *OpenAICompatProvider:
 		if large != "" {
 			p.models[ModelLarge] = large
