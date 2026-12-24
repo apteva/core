@@ -278,7 +278,8 @@ Records without provenance require explicit management deletion.
 
 Writers append one line per record to `memory.jsonl`: a memory, a tombstone
 for a dropped or replaced memory, or a forget marker. Core rewrites the file
-to the forget markers plus the active records when the agent starts and
+to the forget markers, the kept ids (below) and the active records when the
+agent starts and
 whenever the dead records number at least 32 and at least as many as the
 active ones. The new file is written whole, synced and renamed over the old
 one. Forget markers are never removed.
@@ -286,8 +287,18 @@ one. Forget markers are never removed.
 After a compaction the reason a record was dropped is only in the log. A
 record that replaced others keeps the first id of its chain in `root`, so a
 writer that pushes the same id again (`POST /memory` with an `id`) still
-replaces that record. The id of a record that was dropped with no replacement
-is forgotten; pushing it again creates a new record.
+replaces that record. The id of a pushed record that was dropped with no
+replacement is forgotten; pushing it again creates a new record.
+
+The flush and the learner derive a record's id from its content and never save
+the same id twice, so a fact that was deleted stays deleted when the same words
+are read again. A compaction keeps those ids as tombstones without content or
+reason.
+
+A write that fails halfway is cut off again, and a fragment left by a crash is
+closed before the next record is written. Lines that cannot be read are skipped
+on load and moved to `memory.jsonl.unreadable` before the journal is rewritten.
+Resetting memory deletes that file.
 
 The two checkpoint files (`memory-checkpoints.json`, `memory-excerpts.json`)
 list the history entries already processed. Entries no history file holds any
@@ -299,10 +310,15 @@ Every memory call to the embedding backend takes the caller's deadline. After
 a failed call the backend is left alone for 30 seconds: a record written in
 that time is saved at once without a vector, and an excerpt pass ends. An
 input the backend refuses (too long, for example) does not start the pause.
+Neither do failures of the excerpt pass and the repair below, which run in the
+background: they skip the text that failed, try the next one, and end after
+three failures in a row.
 
 Once a minute Core embeds up to 16 active records that have no vector, or one
 of another length than the backend now returns, as long as recall or search is
-on. Content the backend refused is not sent again until the next start.
+on. Content the backend refused is not sent again until the next start. A
+record that failed for another reason is tried again after 2 minutes, then at
+growing intervals up to an hour, so it does not hold up the records after it.
 
 ## Cost and bounds
 

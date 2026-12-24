@@ -173,11 +173,14 @@ type MemoryStore struct {
 	unembeddable     map[[32]byte]bool // content the backend refused; not retried in this process
 	embeddingDim     atomic.Int64      // vector length the backend last returned
 	mu               sync.RWMutex
-	records          []MemoryRecord  // what the journal file holds, in order
-	byID             map[string]int  // id → index in records
-	roots            map[string]bool // Root of every held record; nil until first needed
-	forgotten        map[string]bool // threads with a forget marker; nil until first needed
-	compactHold      int             // after a failed compaction: dead count to wait for
+	records          []MemoryRecord            // what the journal file holds, in order
+	byID             map[string]int            // id → index in records
+	roots            map[string]bool           // Root of every held record; nil until first needed
+	forgotten        map[string]bool           // threads with a forget marker; nil until first needed
+	compactHold      int                       // after a failed compaction: dead count to wait for
+	unreadable       [][]byte                  // journal lines load could not use; saved aside before a rewrite
+	keptDrops        int                       // tombstones a compaction kept (see compactLocked)
+	embeddingRetry   map[string]embeddingRetry // backfill failures by record id, under embeddingMu
 	active           map[string]MemoryRecord
 	activeOrder      []string
 	lexical          map[string]map[string]int
@@ -345,24 +348,24 @@ func (ms *MemoryStore) load() {
 	if err != nil {
 		return
 	}
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 64*1024), 32<<20)
-	line := 0
-	for scanner.Scan() {
-		line++
-		var rec MemoryRecord
-		if err := json.Unmarshal(scanner.Bytes(), &rec); err != nil {
-			logMsg("MEMORY", fmt.Sprintf("skipping corrupt journal record %d: %v", line, err))
+	for i, line := range bytes.Split(data, []byte("\n")) {
+		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		if rec.ID == "" {
+		var rec MemoryRecord
+		err := json.Unmarshal(line, &rec)
+		if err == nil && rec.ID == "" {
+			err = errors.New("no id")
+		}
+		if err != nil {
+			// One bad line costs that line only. It is kept so that a
+			// compaction does not erase it.
+			logMsg("MEMORY", fmt.Sprintf("skipping unreadable journal line %d (%d bytes): %v", i+1, len(line), err))
+			ms.unreadable = append(ms.unreadable, append([]byte(nil), line...))
 			continue
 		}
 		ms.records = append(ms.records, rec)
 		ms.byID[rec.ID] = len(ms.records) - 1
-	}
-	if err := scanner.Err(); err != nil {
-		logMsg("MEMORY", fmt.Sprintf("journal read stopped at record %d: %v", line, err))
 	}
 	ms.rebuildActiveLocked()
 	logMsg("MEMORY", fmt.Sprintf("loaded %d records (%d active)", len(ms.records), ms.activeCount()))
@@ -586,16 +589,7 @@ func (ms *MemoryStore) appendRecordsLocked(records ...MemoryRecord) error {
 			return err
 		}
 	}
-	f, err := os.OpenFile(ms.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	_ = f.Chmod(0600)
-	defer f.Close()
-	if _, err := f.Write(payload.Bytes()); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
+	if err := appendJournalBytes(ms.path, payload.Bytes()); err != nil {
 		return err
 	}
 	ms.ensureActiveLocked()
@@ -726,7 +720,7 @@ func (ms *MemoryStore) knownLocked(id string) bool {
 		return ms.roots[id]
 	}
 	for _, rec := range ms.records {
-		if rec.Root == id {
+		if rec.Root == id || rec.keptDrop() && rec.IDTarget == id {
 			return true
 		}
 	}
@@ -735,8 +729,9 @@ func (ms *MemoryStore) knownLocked(id string) bool {
 
 // HasID reports whether an id is known: a record the journal still holds
 // (active, tombstoned, or superseded) or the first id of a chain of
-// replacements whose latest record is still held. Compaction forgets the
-// ids of records that were removed without a replacement.
+// replacements whose latest record is still held. Compaction keeps the ids
+// that Core derives from a record's content and forgets the ids of other
+// records that were removed without a replacement.
 func (ms *MemoryStore) HasID(id string) bool {
 	ms.mu.RLock()
 	defer ms.mu.RUnlock()
@@ -1564,6 +1559,11 @@ func (ms *MemoryStore) Reset() error {
 	if err := atomicWriteFile(ms.path, payload.Bytes(), 0600); err != nil {
 		return err
 	}
+	// Lines set aside from an earlier journal are memories too.
+	if err := os.Remove(ms.unreadablePath()); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	ms.unreadable = nil
 	ms.records = retained
 	ms.byID = map[string]int{}
 	for i, rec := range retained {
@@ -1578,6 +1578,7 @@ func (ms *MemoryStore) Reset() error {
 	ms.embeddingCache = nil
 	ms.embeddingRetryAt = time.Time{}
 	ms.unembeddable = nil
+	ms.embeddingRetry = nil
 	ms.embeddingMu.Unlock()
 	ms.indexJournalLocked()
 	ms.compactHold = 0

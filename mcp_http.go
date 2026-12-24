@@ -34,7 +34,8 @@ type MCPHTTPServer struct {
 	lifetime     context.Context
 	cancel       context.CancelFunc
 	Name         string
-	mu           sync.Mutex // guards url (after redirect)
+	mu           sync.Mutex // guards url (after redirect) and sessionID
+	renewing     sync.Mutex // held while a new session is negotiated
 	url          string
 	sessionID    string
 	nextID       atomic.Int64
@@ -42,6 +43,12 @@ type MCPHTTPServer struct {
 }
 
 func connectMCPHTTP(name, url string) (*MCPHTTPServer, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), mcpInitTimeout)
+	defer cancel()
+	return connectMCPHTTPContext(ctx, name, url)
+}
+
+func connectMCPHTTPContext(ctx context.Context, name, url string) (*MCPHTTPServer, error) {
 	srv := &MCPHTTPServer{
 		Name: name,
 		url:  url,
@@ -58,10 +65,15 @@ func connectMCPHTTP(name, url string) (*MCPHTTPServer, error) {
 		},
 	}
 
-	// Initialize
-	initCtx, cancelInit := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancelInit()
-	result, headers, err := srv.callWithHeadersContext(initCtx, "initialize", map[string]any{
+	if err := srv.initialize(ctx); err != nil {
+		return nil, fmt.Errorf("initialize: %w", err)
+	}
+	return srv, nil
+}
+
+// initialize opens a session and stores its id, if the server gives one.
+func (s *MCPHTTPServer) initialize(ctx context.Context) error {
+	_, headers, err := s.callWithHeadersContext(ctx, "initialize", map[string]any{
 		"protocolVersion": "2025-03-26",
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]string{
@@ -70,19 +82,35 @@ func connectMCPHTTP(name, url string) (*MCPHTTPServer, error) {
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("initialize: %w", err)
+		return err
 	}
-	_ = result
-
-	// Store session ID if provided
-	if sid := headers.Get("Mcp-Session-Id"); sid != "" {
-		srv.sessionID = sid
-	}
+	s.mu.Lock()
+	s.sessionID = headers.Get("Mcp-Session-Id")
+	s.mu.Unlock()
 
 	// Send initialized notification
-	srv.notify("notifications/initialized", nil)
+	s.notify(ctx, "notifications/initialized", nil)
+	return nil
+}
 
-	return srv, nil
+func (s *MCPHTTPServer) session() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionID
+}
+
+// renewSession replaces a session the server no longer knows. Callers that
+// failed on the same session share one renewal.
+func (s *MCPHTTPServer) renewSession(ctx context.Context, expired string) error {
+	s.renewing.Lock()
+	defer s.renewing.Unlock()
+	if s.session() != expired {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, mcpListToolsTimeout)
+	defer cancel()
+	logMsg("MCP-HTTP", fmt.Sprintf("%s: session expired, initializing again", s.Name))
+	return s.initialize(ctx)
 }
 
 // decodeMCPBody extracts the JSON-RPC payload from either a plain JSON body
@@ -110,14 +138,15 @@ func decodeMCPBody(contentType string, body []byte) ([]byte, error) {
 	return body, nil
 }
 
-// doPOST issues a POST to the current URL, manually following 307/308
+// doPOSTContext issues a POST to the current URL, manually following 307/308
 // redirects up to 3 hops while preserving the body. Returns the response
 // headers + raw body bytes. Updates srv.url in-place to the post-redirect
 // URL so subsequent calls skip the redirect entirely.
-func (s *MCPHTTPServer) doPOST(body []byte, includeAccept bool) (http.Header, []byte, int, error) {
-	return s.doPOSTContext(context.Background(), body, includeAccept)
-}
 func (s *MCPHTTPServer) doPOSTContext(ctx context.Context, body []byte, includeAccept bool) (http.Header, []byte, int, error) {
+	return s.postInSession(ctx, body, includeAccept, s.session())
+}
+
+func (s *MCPHTTPServer) postInSession(ctx context.Context, body []byte, includeAccept bool, sessionID string) (http.Header, []byte, int, error) {
 	s.lifetimeOnce.Do(func() { s.lifetime, s.cancel = context.WithCancel(context.Background()) })
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -128,13 +157,12 @@ func (s *MCPHTTPServer) doPOSTContext(ctx context.Context, body []byte, includeA
 	}
 	s.mu.Lock()
 	currentURL := s.url
-	sessionID := s.sessionID
 	s.mu.Unlock()
 
 	for attempt := 0; attempt < 4; attempt++ {
 		httpReq, err := http.NewRequestWithContext(ctx, "POST", currentURL, bytes.NewReader(body))
 		if err != nil {
-			return nil, nil, 0, fmt.Errorf("request: %w", err)
+			return nil, nil, 0, fmt.Errorf("request: %w", withoutURL(err))
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
 		if includeAccept {
@@ -156,7 +184,7 @@ func (s *MCPHTTPServer) doPOSTContext(ctx context.Context, body []byte, includeA
 
 		resp, err := s.client.Do(httpReq)
 		if err != nil {
-			return nil, nil, 0, fmt.Errorf("http: %w", err)
+			return nil, nil, 0, fmt.Errorf("http: %w", withoutURL(err))
 		}
 		if resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect {
 			loc := resp.Header.Get("Location")
@@ -168,15 +196,15 @@ func (s *MCPHTTPServer) doPOSTContext(ctx context.Context, body []byte, includeA
 			// the URL we just POSTed to so "/mcp/inner" → full URL.
 			base, berr := url.Parse(currentURL)
 			if berr != nil {
-				return nil, nil, resp.StatusCode, fmt.Errorf("parse current URL: %w", berr)
+				return nil, nil, resp.StatusCode, fmt.Errorf("parse current URL: %w", withoutURL(berr))
 			}
 			target, perr := url.Parse(loc)
 			if perr != nil {
-				return nil, nil, resp.StatusCode, fmt.Errorf("parse Location: %w", perr)
+				return nil, nil, resp.StatusCode, fmt.Errorf("parse Location: %w", withoutURL(perr))
 			}
 			resolved := base.ResolveReference(target)
 			if !sameOriginURL(base, resolved) {
-				return nil, nil, resp.StatusCode, fmt.Errorf("cross-origin MCP redirect refused: %s", resolved.Redacted())
+				return nil, nil, resp.StatusCode, fmt.Errorf("cross-origin MCP redirect refused: %s://%s", resolved.Scheme, resolved.Host)
 			}
 			currentURL = resolved.String()
 			continue
@@ -223,9 +251,6 @@ func isAptevaBlobMCPURL(raw string) bool {
 		(isAptevaAppMCPURL(raw) || strings.HasPrefix(u.Path, "/mcp/"))
 }
 
-func (s *MCPHTTPServer) callWithHeaders(method string, params any) (json.RawMessage, http.Header, error) {
-	return s.callWithHeadersContext(context.Background(), method, params)
-}
 func (s *MCPHTTPServer) callWithHeadersContext(ctx context.Context, method string, params any) (json.RawMessage, http.Header, error) {
 	id := s.nextID.Add(1)
 	logMsg("MCP-HTTP", fmt.Sprintf("call %s id=%d", method, id))
@@ -236,9 +261,24 @@ func (s *MCPHTTPServer) callWithHeadersContext(ctx context.Context, method strin
 		Method:  method,
 		Params:  params,
 	}
-	data, _ := json.Marshal(req)
+	data, err := json.Marshal(req)
+	if err != nil {
+		return nil, nil, fmt.Errorf("encode %s: %w", method, err)
+	}
 
-	headers, body, status, err := s.doPOSTContext(ctx, data, true)
+	session := s.session()
+	if method == "initialize" {
+		session = ""
+	}
+	headers, body, status, err := s.postInSession(ctx, data, true, session)
+	if err == nil && status == http.StatusNotFound && session != "" {
+		// The server ended the session, for example by restarting. It did not
+		// run the request, so it is sent once more in a new session.
+		if err = s.renewSession(ctx, session); err != nil {
+			return nil, headers, fmt.Errorf("renew MCP session: %w", err)
+		}
+		headers, body, status, err = s.postInSession(ctx, data, true, s.session())
+	}
 	if err != nil {
 		return nil, headers, err
 	}
@@ -314,24 +354,28 @@ func schemaPropKeys(schema map[string]any) []string {
 	return keys
 }
 
-func (s *MCPHTTPServer) call(method string, params any) (json.RawMessage, error) {
-	result, _, err := s.callWithHeaders(method, params)
-	return result, err
-}
-
-func (s *MCPHTTPServer) notify(method string, params any) {
+func (s *MCPHTTPServer) notify(ctx context.Context, method string, params any) {
 	req := jsonRPCRequest{
 		JSONRPC: "2.0",
 		Method:  method,
 		Params:  params,
 	}
 	data, _ := json.Marshal(req)
-	// Best-effort — ignore response. doPOST still handles redirects.
-	_, _, _, _ = s.doPOST(data, false)
+	// Best-effort — ignore response. doPOSTContext still handles redirects.
+	_, _, _, _ = s.doPOSTContext(ctx, data, false)
 }
 
 func (s *MCPHTTPServer) ListTools() ([]mcpToolDef, error) {
-	return listAllMCPTools(s.call)
+	ctx, cancel := context.WithTimeout(context.Background(), mcpListToolsTimeout)
+	defer cancel()
+	return s.ListToolsContext(ctx)
+}
+
+func (s *MCPHTTPServer) ListToolsContext(ctx context.Context) ([]mcpToolDef, error) {
+	return listAllMCPTools(func(method string, params any) (json.RawMessage, error) {
+		result, _, err := s.callWithHeadersContext(ctx, method, params)
+		return result, err
+	})
 }
 
 func (s *MCPHTTPServer) CallTool(name string, args map[string]string) (ToolResponse, error) {

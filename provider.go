@@ -123,17 +123,17 @@ func llmMaxConnsPerHost() int {
 }
 
 // streamIdleTimeout is how long we wait between bytes on a streaming
-// provider response before declaring the stream stalled. Chosen above
-// typical reasoning-model think pauses (which can hit 30-40s on deep
-// chain-of-thought) but well below the point where a real user would
-// give up. Override with APTEVA_STREAM_IDLE_TIMEOUT=<seconds>.
+// provider response before declaring the stream stalled. Not every provider
+// sends keepalives, so a model that reasons silently at a high effort looks
+// the same as a dead connection for minutes. The limit matches the one for
+// the first byte. Override with APTEVA_STREAM_IDLE_TIMEOUT=<seconds>.
 func streamIdleTimeout() time.Duration {
 	if v := os.Getenv("APTEVA_STREAM_IDLE_TIMEOUT"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return time.Duration(n) * time.Second
 		}
 	}
-	return 60 * time.Second
+	return 180 * time.Second
 }
 
 // extractProviderRequestIDs pulls known request-id headers from an
@@ -272,6 +272,7 @@ type ToolResult struct {
 	SHA256             string             `json:"sha256,omitempty"`
 	ArchiveRef         string             `json:"archive_ref,omitempty"`
 	ContentIsPreview   bool               `json:"content_is_preview,omitempty"`
+	NotArchived        bool               `json:"not_archived,omitempty"` // the archive was full; Content is all that was kept
 }
 
 // BuiltinTool defines a provider-side tool (executed by the LLM provider, not by us).
@@ -301,6 +302,7 @@ type ChatResponse struct {
 	ServerResults            []ServerToolResult     // tools the PROVIDER already executed
 	GeneratedFiles           []FileRef              // hosted artifacts; metadata only, bytes remain in the gateway
 	ProviderState            *ProviderResponseState // opaque provider output items needed for stateless continuation
+	Truncated                string                 // provider stop reason when the answer is still cut off at the output limit after Core asked for the rest; empty for a complete answer
 	Usage                    TokenUsage
 }
 
@@ -503,15 +505,7 @@ func applyModelOverrides(provider LLMProvider, models map[string]string) {
 
 	switch p := provider.(type) {
 	case *GoogleProvider:
-		if large != "" {
-			p.SetModel(large)
-		}
-		if medium != "" {
-			p.models[ModelMedium] = medium
-		}
-		if small != "" {
-			p.models[ModelSmall] = small
-		}
+		p.setTierModels(large, medium, small)
 	case *OpenAICompatProvider:
 		if large != "" {
 			p.models[ModelLarge] = large

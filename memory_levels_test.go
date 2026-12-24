@@ -698,7 +698,12 @@ func TestExcerptsRespectSwitchExclusionsAndEmbeddingFailures(t *testing.T) {
 		t.Fatalf("failing backend: n=%d err=%v", n, err)
 	}
 	store.backend = backend
-	// The failure paused every embedding call; the next pass does not try.
+	// The failure does not pause the calls recall makes, but a pause another
+	// caller started is respected.
+	if store.embeddingPaused() {
+		t.Fatal("a background writer paused recall's embedding calls")
+	}
+	store.embeddingRetryAt = time.Now().Add(time.Minute)
 	if n, err := history.excerptPass(context.Background()); n != 0 || !errors.Is(err, errEmbeddingPaused) {
 		t.Fatalf("during the pause: n=%d err=%v", n, err)
 	}

@@ -30,7 +30,7 @@ func runBridgeReaderMessages(t *testing.T, rt *RealtimeThinker, socket *realtime
 	socket.conn = conn
 	done := make(chan error, 1)
 	go func() {
-		done <- runRealtimeAudioBridgeReader(context.Background(), socket, &audioBridgeRegistration{}, api, "voice")
+		done <- runRealtimeAudioBridgeReader(context.Background(), socket, &audioBridgeRegistration{}, api, func() string { return "voice" })
 	}()
 	for _, payload := range payloads {
 		if err := wsutil.WriteClientMessage(peer, ws.OpText, []byte(payload)); err != nil {

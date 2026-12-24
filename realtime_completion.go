@@ -7,7 +7,10 @@ import (
 	"time"
 )
 
+// A closing may take as long as it takes to say. Only a closing that stops
+// making progress is cut, plus a cap in case progress never ends.
 const realtimeCompletionTimeout = 5 * time.Second
+const realtimeCompletionCap = realtimeOutputBufferDuration + 30*time.Second
 const realtimeCompletionQuietPeriod = 100 * time.Millisecond
 
 type realtimeCompletion struct {
@@ -164,6 +167,13 @@ func (d *realtimeDelivery) snapshot() (pending, awaiting int, data map[string]an
 	}
 }
 
+// progress changes whenever audio is generated, leaves the queue or is heard.
+func (d *realtimeDelivery) progress() [3]int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return [3]int{d.queued, d.queued - d.pending, d.played}
+}
+
 func (rt *RealtimeThinker) completionRequested() bool {
 	rt.lifecycleMu.Lock()
 	defer rt.lifecycleMu.Unlock()
@@ -223,8 +233,10 @@ func (rt *RealtimeThinker) finishRealtimeCompletion(session RealtimeSession) {
 	if timeout <= 0 {
 		timeout = realtimeCompletionTimeout
 	}
-	deadline := rt.completion.requestedAt.Add(timeout)
+	requestedAt := rt.completion.requestedAt
 	rt.lifecycleMu.Unlock()
+	deadline, limit := requestedAt.Add(timeout), requestedAt.Add(realtimeCompletionCap)
+	progress := rt.delivery.progress()
 	ticker := time.NewTicker(10 * time.Millisecond)
 	defer ticker.Stop()
 	var settledAt time.Time
@@ -279,6 +291,12 @@ func (rt *RealtimeThinker) finishRealtimeCompletion(session RealtimeSession) {
 			}
 		} else {
 			settledAt = time.Time{}
+		}
+		if current := rt.delivery.progress(); current != progress {
+			progress, deadline = current, time.Now().Add(timeout)
+			if deadline.After(limit) {
+				deadline = limit
+			}
 		}
 		if !time.Now().Before(deadline) {
 			rt.setCompletionOutcome("timed_out")

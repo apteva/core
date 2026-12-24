@@ -70,6 +70,7 @@ type GoogleProvider struct {
 	activeModel    string // current model ID for cost tracking
 	builtinTools   []string
 	builtinConfigs map[string]BuiltinToolConfig
+	reasoning      ReasoningSettings
 }
 
 func NewGoogleProvider(apiKey string) LLMProvider {
@@ -109,14 +110,81 @@ func (p *GoogleProvider) SetBuiltinTools(tools []string) {
 	p.builtinTools = append([]string(nil), tools...)
 }
 
-func (p *GoogleProvider) WithBuiltins(builtins []string) LLMProvider {
+func (p *GoogleProvider) clone() *GoogleProvider {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	models := map[ModelTier]string{}
 	for tier, model := range p.models {
 		models[tier] = model
 	}
-	clone := &GoogleProvider{apiKey: p.apiKey, models: models, activeModel: p.activeModel, builtinTools: append([]string(nil), p.builtinTools...), builtinConfigs: cloneBuiltinConfigs(p.builtinConfigs)}
+	return &GoogleProvider{apiKey: p.apiKey, models: models, activeModel: p.activeModel, builtinTools: append([]string(nil), p.builtinTools...), builtinConfigs: cloneBuiltinConfigs(p.builtinConfigs), reasoning: p.reasoning}
+}
+
+func (p *GoogleProvider) WithReasoning(settings ReasoningSettings) LLMProvider {
+	clone := p.clone()
+	clone.reasoning = settings
+	return clone
+}
+
+// geminiThinkingLevels lists the thinking levels a Gemini 3 or later text
+// model accepts. Models that are not listed get the three all of them share.
+// https://ai.google.dev/gemini-api/docs/thinking
+func geminiThinkingLevels(model string) []string {
+	switch {
+	case strings.HasPrefix(model, "gemini-3-pro"):
+		return []string{"low", "high"}
+	case strings.HasPrefix(model, "gemini-helium"):
+		return []string{"minimal", "low", "medium", "high", "xhigh"}
+	case strings.HasPrefix(model, "gemini-4-neon"), strings.HasPrefix(model, "gemini-4-hydrogen"):
+		return []string{"low", "medium", "high", "xhigh"}
+	case strings.HasPrefix(model, "gemini-3-flash"), strings.HasPrefix(model, "gemini-3.6-flash"),
+		strings.HasPrefix(model, "gemini-3.5-flash-lite"), strings.HasPrefix(model, "gemini-3.1-flash-lite"):
+		return []string{"minimal", "low", "medium", "high"}
+	}
+	return []string{"low", "medium", "high"}
+}
+
+// geminiThinkingConfig maps an agent reasoning level to the model's thinking
+// control, and names the effort that was sent. Auto keeps the model default.
+// Gemini 3 and later take a level and cannot turn thinking off; Gemini 2.5
+// takes a token budget and rejects a level.
+func geminiThinkingConfig(level ReasoningLevel, model string) (map[string]any, string) {
+	level = normalizeReasoningLevel(level)
+	model = strings.ToLower(strings.TrimSpace(model))
+	if level == ReasoningAuto || !strings.HasPrefix(model, "gemini-") || strings.Contains(model, "image") {
+		return nil, ""
+	}
+	if strings.HasPrefix(model, "gemini-2.5") {
+		lowest, highest := 0, 24576
+		if strings.HasPrefix(model, "gemini-2.5-pro") {
+			lowest, highest = 128, 32768
+		}
+		switch level {
+		case ReasoningNone:
+			return map[string]any{"thinkingBudget": lowest}, "none"
+		case ReasoningMinimal:
+			return map[string]any{"thinkingBudget": 512}, "minimal"
+		case ReasoningLow:
+			return map[string]any{"thinkingBudget": 2048}, "low"
+		case ReasoningMedium:
+			return map[string]any{"thinkingBudget": 8192}, "medium"
+		}
+		return map[string]any{"thinkingBudget": highest}, "high"
+	}
+	if strings.HasPrefix(model, "gemini-2") || strings.HasPrefix(model, "gemini-1") {
+		return nil, ""
+	}
+	levels := geminiThinkingLevels(model)
+	caps := ModelCapabilities{}
+	for _, effort := range levels {
+		caps.SupportedReasoningLevels = append(caps.SupportedReasoningLevels, ModelReasoningCapability{Effort: effort})
+	}
+	effort := reasoningEffortForCapabilities(caps, level.String())
+	return map[string]any{"thinkingLevel": strings.ToUpper(effort)}, effort
+}
+
+func (p *GoogleProvider) WithBuiltins(builtins []string) LLMProvider {
+	clone := p.clone()
 	if builtins != nil {
 		clone.builtinTools = append([]string(nil), builtins...)
 		clone.builtinConfigs = narrowBuiltinConfigs(clone.builtinConfigs, builtins)
@@ -132,7 +200,22 @@ func (p *GoogleProvider) CostPer1M() (float64, float64, float64) {
 	return 1.50, 0.15, 7.50
 }
 
-// SetModel updates the active model. Called from TUI model cycling.
+// setTierModels applies configured model IDs to their own tiers. A model Core
+// has no metadata for is used as given: the catalog moves faster than the
+// table above.
+func (p *GoogleProvider) setTierModels(large, medium, small string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for tier, model := range map[ModelTier]string{ModelLarge: large, ModelMedium: medium, ModelSmall: small} {
+		if model != "" {
+			p.models[tier] = model
+		}
+	}
+	p.activeModel = p.models[ModelLarge]
+}
+
+// SetModel switches every tier to one known model. Called from TUI model
+// cycling.
 func (p *GoogleProvider) SetModel(modelID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -251,9 +334,13 @@ type geminiStreamResponse struct {
 			Parts []geminiPart `json:"parts"`
 		} `json:"content"`
 	} `json:"candidates"`
+	PromptFeedback *struct {
+		BlockReason string `json:"blockReason"`
+	} `json:"promptFeedback"`
 	UsageMetadata *struct {
 		PromptTokenCount        int `json:"promptTokenCount"`
 		CandidatesTokenCount    int `json:"candidatesTokenCount"`
+		ThoughtsTokenCount      int `json:"thoughtsTokenCount"` // billed as output, reported apart from candidates
 		CachedContentTokenCount int `json:"cachedContentTokenCount"`
 	} `json:"usageMetadata"`
 }
@@ -295,6 +382,9 @@ func (p *GoogleProvider) Chat(ctx context.Context, messages []Message, model str
 			var parts []geminiPart
 			for _, tr := range m.ToolResults {
 				response := map[string]any{"result": tr.Content}
+				if tr.IsError {
+					response = map[string]any{"error": tr.Content}
+				}
 				parts = append(parts, geminiPart{
 					FunctionResponse: &geminiFunctionResponse{
 						Name:     tr.ToolName,
@@ -446,6 +536,11 @@ func (p *GoogleProvider) Chat(ctx context.Context, messages []Message, model str
 		},
 		Tools: geminiTools,
 	}
+	effectiveEffort := "provider-default"
+	if thinking, effort := geminiThinkingConfig(p.reasoning.Level, model); thinking != nil {
+		reqBody.GenerationConfig["thinkingConfig"] = thinking
+		effectiveEffort = effort
+	}
 
 	body, err := json.Marshal(reqBody)
 	if err != nil {
@@ -455,13 +550,15 @@ func (p *GoogleProvider) Chat(ctx context.Context, messages []Message, model str
 		return ChatResponse{}, err
 	}
 
-	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse&key=%s", model, p.apiKey)
+	url := fmt.Sprintf("https://generativelanguage.googleapis.com/v1beta/models/%s:streamGenerateContent?alt=sse", model)
 
 	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewReader(body))
 	if err != nil {
 		return ChatResponse{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// Never in the URL: transport errors quote the URL.
+	req.Header.Set("x-goog-api-key", p.apiKey)
 
 	resp, err := tracedProviderHTTP(req)
 	if err != nil {
@@ -479,7 +576,31 @@ func (p *GoogleProvider) Chat(ctx context.Context, messages []Message, model str
 		logMsg("GEMINI", fmt.Sprintf("stream idle for %s on model=%s", streamIdleTimeout(), model))
 	})
 	defer idleBody.Close()
-	return parseGeminiStreamReady(idleBody, onChunk, onToolChunk, toolReadyObserverFromContext(ctx))
+	response, err := parseGeminiStreamReady(idleBody, onChunk, onToolChunk, toolReadyObserverFromContext(ctx))
+	response.RequestedReasoningEffort = normalizeReasoningLevel(p.reasoning.Level).String()
+	response.EffectiveReasoningEffort = effectiveEffort
+	return response, err
+}
+
+// geminiStopError turns a finish reason other than STOP into an error, or
+// nil. Only the token limit leaves a usable part of an answer.
+func geminiStopError(reason string, partial ChatResponse) error {
+	switch reason {
+	case "", "STOP":
+		return nil
+	case "MAX_TOKENS":
+		cut := &outputTruncatedError{Provider: "Gemini", Reason: reason}
+		for _, call := range partial.ToolCalls {
+			cut.Tools = append(cut.Tools, call.Name)
+		}
+		partial.ToolCalls = nil
+		cut.Partial = partial
+		return cut
+	case "SAFETY", "RECITATION", "LANGUAGE", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "ESCALATION",
+		"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
+		return &responseBlockedError{Provider: "Gemini", Reason: reason}
+	}
+	return fmt.Errorf("Gemini incomplete response: %s", reason)
 }
 
 func parseGeminiStream(stream io.Reader, onChunk func(string), onToolChunk func(string, string, string)) (ChatResponse, error) {
@@ -493,7 +614,7 @@ func parseGeminiStreamReady(stream io.Reader, onChunk func(string), onToolChunk 
 	var serverResults []ServerToolResult
 	callPrefix := "gemini_" + newULID()
 	toolCallSeq := 0
-	completedStream := false
+	finishReason := ""
 
 	scanner := bufio.NewScanner(stream)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
@@ -510,12 +631,12 @@ func parseGeminiStreamReady(stream io.Reader, onChunk func(string), onToolChunk 
 			continue
 		}
 
+		if event.PromptFeedback != nil && event.PromptFeedback.BlockReason != "" {
+			return ChatResponse{}, &responseBlockedError{Provider: "Gemini", Reason: event.PromptFeedback.BlockReason, Detail: "the prompt was blocked"}
+		}
 		for _, candidate := range event.Candidates {
 			if candidate.FinishReason != "" {
-				if candidate.FinishReason != "STOP" {
-					return ChatResponse{}, fmt.Errorf("Gemini incomplete response: %s", candidate.FinishReason)
-				}
-				completedStream = true
+				finishReason = candidate.FinishReason
 			}
 			for _, part := range candidate.Content.Parts {
 				if part.ExecutableCode != nil {
@@ -576,7 +697,7 @@ func parseGeminiStreamReady(stream io.Reader, onChunk func(string), onToolChunk 
 
 		if event.UsageMetadata != nil {
 			usage.PromptTokens = event.UsageMetadata.PromptTokenCount
-			usage.CompletionTokens = event.UsageMetadata.CandidatesTokenCount
+			usage.CompletionTokens = event.UsageMetadata.CandidatesTokenCount + event.UsageMetadata.ThoughtsTokenCount
 			usage.CachedTokens = event.UsageMetadata.CachedContentTokenCount
 		}
 	}
@@ -584,8 +705,11 @@ func parseGeminiStreamReady(stream io.Reader, onChunk func(string), onToolChunk 
 		return ChatResponse{}, fmt.Errorf("Gemini stream read error: %w", err)
 	}
 
-	if !completedStream {
+	if finishReason == "" {
 		return ChatResponse{}, fmt.Errorf("Gemini stream ended before finishReason")
+	}
+	if err := geminiStopError(finishReason, ChatResponse{Text: full.String(), ToolCalls: toolCalls, ServerResults: serverResults, Usage: usage}); err != nil {
+		return ChatResponse{Usage: usage}, err
 	}
 	response := full.String()
 	preview := response

@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -50,6 +52,11 @@ type openAICompatOptionalField struct {
 }
 
 type openAICompatRequestOptionsContextKey struct{}
+
+const (
+	fireworksOutputTokens    = 16384
+	fireworksMaxOutputTokens = 65536 // after an answer was cut off
+)
 
 func withOpenAICompatRequestOptions(ctx context.Context, options openAICompatRequestOptions) context.Context {
 	if ctx == nil {
@@ -182,6 +189,24 @@ type openaiToolCallDelta struct {
 		Name      string `json:"name,omitempty"`
 		Arguments string `json:"arguments,omitempty"`
 	} `json:"function,omitempty"`
+}
+
+// openaiPendingTool collects one streamed tool call.
+type openaiPendingTool struct {
+	id         string
+	name       string
+	argsJSON   strings.Builder
+	pendingBuf strings.Builder // chunks accumulated before the id arrived
+	ready      bool            // llm.tool_ready already reported
+}
+
+// arguments returns the call's JSON arguments. Gateways send no argument text
+// at all for a tool that takes none.
+func (t *openaiPendingTool) arguments() string {
+	if args := t.argsJSON.String(); strings.TrimSpace(args) != "" {
+		return args
+	}
+	return "{}"
 }
 
 // openaiToolDef is the OpenAI tool format for the request.
@@ -355,6 +380,12 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, messages []Message, mod
 		}
 		reqMap["tools"] = defs
 	}
+	// Fireworks stops after 2048 tokens unless a limit is sent, and lowers a
+	// limit that does not fit the context window.
+	// https://docs.fireworks.ai/api-reference/post-chatcompletions
+	if p.name == "fireworks" {
+		reqMap["max_tokens"] = outputLimitFromContext(ctx, fireworksOutputTokens)
+	}
 	for key, value := range requestOptions.Fields {
 		reqMap[key] = value
 	}
@@ -478,14 +509,7 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, messages []Message, mod
 	var fullReasoning strings.Builder
 	var usage TokenUsage
 	// Track streamed tool calls by index
-	type pendingTool struct {
-		id         string
-		name       string
-		argsJSON   strings.Builder
-		pendingBuf strings.Builder // chunks accumulated before tc.ID arrived
-		ready      bool            // llm.tool_ready already reported
-	}
-	pendingTools := make(map[int]*pendingTool)
+	pendingTools := make(map[int]*openaiPendingTool)
 	// Chat Completions has no per-call "done" event. A call is complete
 	// when the stream moves on to a different index, or when it finishes.
 	// Arguments that do not parse yet (a gateway interleaving two calls)
@@ -495,16 +519,17 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, messages []Message, mod
 		if onToolReady == nil {
 			return
 		}
-		for i := 0; i < len(pendingTools); i++ {
-			pt, ok := pendingTools[i]
-			if !ok || pt.ready || i == writing {
+		for _, i := range slices.Sorted(maps.Keys(pendingTools)) {
+			pt := pendingTools[i]
+			if pt.ready || i == writing {
 				continue
 			}
-			pt.ready = notifyToolReady(onToolReady, pt.name, pt.id, pt.argsJSON.String())
+			pt.ready = notifyToolReady(onToolReady, pt.name, pt.id, pt.arguments())
 		}
 	}
 
 	streamDone := false
+	finishReason := ""
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -550,9 +575,7 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, messages []Message, mod
 		}
 		for _, choice := range event.Choices {
 			if choice.FinishReason != nil && *choice.FinishReason != "" {
-				if *choice.FinishReason == "length" || *choice.FinishReason == "content_filter" {
-					return ChatResponse{}, fmt.Errorf("incomplete OpenAI-compatible response: %s", *choice.FinishReason)
-				}
+				finishReason = *choice.FinishReason
 				streamDone = true
 			}
 		}
@@ -590,7 +613,7 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, messages []Message, mod
 				}
 				pt, ok := pendingTools[tc.Index]
 				if !ok {
-					pt = &pendingTool{}
+					pt = &openaiPendingTool{}
 					pendingTools[tc.Index] = pt
 				}
 				markToolsReady(tc.Index)
@@ -622,7 +645,7 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, messages []Message, mod
 				}
 			}
 		}
-		if streamDone {
+		if streamDone && finishReason != "length" && finishReason != "content_filter" {
 			markToolsReady(-1)
 		}
 		if event.Usage != nil {
@@ -650,14 +673,27 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, messages []Message, mod
 		return failed("stream_incomplete", fmt.Errorf("provider stream ended before completion"))
 	}
 
+	switch finishReason {
+	case "content_filter":
+		return failed("blocked", &responseBlockedError{Provider: p.name, Reason: finishReason})
+	case "length":
+		cut := &outputTruncatedError{Provider: p.name, Reason: finishReason, Partial: ChatResponse{Text: full.String(), Reasoning: fullReasoning.String(), Usage: usage}}
+		for _, i := range slices.Sorted(maps.Keys(pendingTools)) {
+			cut.Tools = append(cut.Tools, pendingTools[i].name)
+		}
+		if limit, ok := reqMap["max_tokens"].(int); ok {
+			cut.RaisedLimit = raisedOutputLimit(model, limit, fireworksMaxOutputTokens, usage.PromptTokens)
+		}
+		return failed("truncated", cut)
+	}
+
 	// Assemble completed tool calls
 	markToolsReady(-1)
 	var toolCalls []NativeToolCall
-	for i := 0; i < len(pendingTools); i++ {
-		pt, ok := pendingTools[i]
-		if !ok {
-			continue
-		}
+	// Some gateways number a single call 1, or skip numbers, so go by the
+	// indexes that arrived.
+	for _, i := range slices.Sorted(maps.Keys(pendingTools)) {
+		pt := pendingTools[i]
 		// Flush any chunks buffered before pt.id arrived. By now the stream
 		// is done so pt.id is either set (happy path — flush under real id)
 		// or never arrived (pathological provider — nothing to emit since
@@ -671,7 +707,8 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, messages []Message, mod
 		if pt.id == "" || pt.name == "" {
 			return failed("tool_invalid", fmt.Errorf("tool call missing identity"))
 		}
-		if err := json.Unmarshal([]byte(pt.argsJSON.String()), &raw); err != nil || raw == nil {
+		argsJSON := pt.arguments()
+		if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil || raw == nil {
 			return failed("tool_invalid", fmt.Errorf("invalid tool arguments for %s", pt.name))
 		} else {
 			for k, v := range raw {
@@ -689,8 +726,8 @@ func (p *OpenAICompatProvider) Chat(ctx context.Context, messages []Message, mod
 			ID:            pt.id,
 			Name:          pt.name,
 			Args:          args,
-			RawArgs:       pt.argsJSON.String(),
-			CanonicalArgs: json.RawMessage(pt.argsJSON.String()),
+			RawArgs:       argsJSON,
+			CanonicalArgs: json.RawMessage(argsJSON),
 		})
 	}
 

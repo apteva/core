@@ -912,14 +912,14 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 
 	// Load conversation history from persistent session (for respawned threads)
 	restoredToolResultBudget, _ := thinker.historicalToolResultBudgets()
-	if saved, summaries := thinker.session.LoadTail(defaultLoadTail, restoredToolResultBudget); len(saved) > 0 {
-		if len(summaries) > 0 {
-			contextBlock := "\n\n[PREVIOUS CONTEXT]\n"
-			for _, s := range summaries {
-				contextBlock += s + "\n"
-			}
-			thinker.messages[0].Content += contextBlock
+	if !opts.Realtime {
+		if err := thinker.session.answerInterruptedCalls(); err != nil {
+			logMsg("SESSION", fmt.Sprintf("[%s] check interrupted calls: %v", id, err))
 		}
+	}
+	if saved, summaries := thinker.session.LoadTail(defaultLoadTail, restoredToolResultBudget); len(saved) > 0 {
+		thinker.setPreviousContext(summaries)
+		thinker.setSystemPrompt(thinker.messages[0].Content)
 		thinker.messages = append(thinker.messages, saved...)
 		thinker.keptToolImages.restore(thinker.session.RetiredChatImages())
 		if thinker.work != nil {
@@ -1041,6 +1041,7 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 			thread.Realtime = rt
 			tm.mu.Unlock()
 			rt.setInitialMessage(thread.initialMessage)
+			tm.armFirstBridge(thread)
 			thinker.startRunLoop(rt.Run)
 		} else {
 			thinker.startRunLoop(thinker.Run)
@@ -1125,12 +1126,8 @@ func (tm *ThreadManager) RenewRealtimeAudioToken(id string) (string, error) {
 	if thread == nil || owner == nil || !thread.IsRealtime || thread.audioIn == nil || thread.audioOut == nil {
 		return "", fmt.Errorf("realtime thread %q not found", id)
 	}
-	owner.mu.Lock()
-	if thread.bridgeCleanupTimer != nil {
-		thread.bridgeCleanupTimer.Stop()
-		thread.bridgeCleanupTimer = nil
-	}
-	owner.mu.Unlock()
+	// The new token may never be used, for example when the caller is gone.
+	owner.armFirstBridge(thread)
 	if thread.Realtime != nil {
 		data := thread.Realtime.shutdownData()
 		data["trigger"], data["reason"] = "audio_bridge_renewed", "audio_bridge_renewed"
@@ -1212,16 +1209,43 @@ func (tm *ThreadManager) realtimeBridgeDisconnected(id string) {
 	if thread.BridgeDisconnectTTL <= 0 {
 		return
 	}
-	owner.mu.Lock()
+	owner.armBridgeCleanup(thread, thread.BridgeDisconnectTTL)
+}
+
+// armFirstBridge bounds the wait for a bridge that was offered but has not
+// connected. A disconnect timer alone never starts when no bridge ever comes,
+// and the provider session would then stay open for good. An outbound call can
+// ring for longer than the disconnect grace, so wait as long as the token lives.
+func (tm *ThreadManager) armFirstBridge(thread *Thread) {
+	if thread.BridgeDisconnectTTL > 0 && thread.audioOut != nil {
+		wait := audioBridgeTTL
+		if thread.BridgeDisconnectTTL > wait {
+			wait = thread.BridgeDisconnectTTL
+		}
+		tm.armBridgeCleanup(thread, wait)
+	}
+}
+
+func (tm *ThreadManager) armBridgeCleanup(thread *Thread, wait time.Duration) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
 	if thread.bridgeCleanupTimer != nil {
 		thread.bridgeCleanupTimer.Stop()
 	}
-	ttl := thread.BridgeDisconnectTTL
-	thread.bridgeCleanupTimer = time.AfterFunc(ttl, func() {
+	var timer *time.Timer
+	timer = time.AfterFunc(wait, func() {
+		// Read the ID now: the thread may have been renamed since.
+		tm.mu.Lock()
+		id := thread.ID
+		current := tm.threads[id] == thread && thread.bridgeCleanupTimer == timer && !thread.bridgeConnected
+		tm.mu.Unlock()
+		if !current || audioBridgeAttached(id) {
+			return
+		}
 		logMsg("REALTIME-AUDIO", fmt.Sprintf("bridge grace expired for thread=%s; stopping", id))
-		owner.KillWithReason(id, "audio_disconnected")
+		tm.KillWithReason(id, "audio_disconnected")
 	})
-	owner.mu.Unlock()
+	thread.bridgeCleanupTimer = timer
 }
 
 // resolveSend resolves aliases and routes an agent-originated message. System
@@ -1678,7 +1702,7 @@ func threadToolHandler(thread *Thread, tm *ThreadManager) ToolHandler {
 							tm.mu.Unlock()
 							t.directive = d
 							if t.rebuildPrompt != nil {
-								t.messages[0] = Message{Role: "system", Content: t.rebuildPrompt("")}
+								t.setSystemPrompt(t.rebuildPrompt(""))
 							}
 							if thread.Realtime != nil {
 								thread.Realtime.transcriptMu.Unlock()
@@ -1997,7 +2021,7 @@ func (tm *ThreadManager) List() []ThreadInfo {
 			Running:             true,
 			Iteration:           status.Iteration,
 			Rate:                status.Rate,
-			NextWakeAt:          status.NextWakeAt,
+			NextWakeAt:          status.nextActivityAt(),
 			Model:               status.Model,
 			Reasoning:           status.Reasoning,
 			Provider:            providerName,
@@ -2161,6 +2185,7 @@ func (tm *ThreadManager) Start(id string) error {
 				return fmt.Errorf("realtime open: %w", err)
 			}
 		}
+		owner.armFirstBridge(thread)
 		thread.Thinker.startRunLoop(thread.Realtime.Run)
 	} else {
 		thread.Thinker.startRunLoop(thread.Thinker.Run)
@@ -2605,7 +2630,7 @@ func (tm *ThreadManager) updateWithOptsNow(id, name, directive string, tools []s
 		thread.Thinker.loadToolDirectory()
 	}
 	if thread.Thinker.rebuildPrompt != nil && len(thread.Thinker.messages) > 0 {
-		thread.Thinker.messages[0] = Message{Role: "system", Content: thread.Thinker.rebuildPrompt("")}
+		thread.Thinker.setSystemPrompt(thread.Thinker.rebuildPrompt(""))
 	}
 	thread.Thinker.publishContextStatus()
 	if realtime != nil {
@@ -2697,7 +2722,7 @@ func (tm *ThreadManager) renameNow(oldID, newID string) error {
 			thread.Realtime.opts.SafetyIdentifier = realtimeSafetyIdentifier(newID)
 		}
 		if thread.Thinker.rebuildPrompt != nil && len(thread.Thinker.messages) > 0 {
-			thread.Thinker.messages[0] = Message{Role: "system", Content: thread.Thinker.rebuildPrompt("")}
+			thread.Thinker.setSystemPrompt(thread.Thinker.rebuildPrompt(""))
 		}
 		thread.Thinker.publishRuntimeStatus()
 		thread.Thinker.publishContextStatus()
@@ -2735,7 +2760,7 @@ func (tm *ThreadManager) renameNow(oldID, newID string) error {
 					_ = thread.Thinker.session.Rename(oldID)
 				}
 				if thread.Thinker.rebuildPrompt != nil && len(thread.Thinker.messages) > 0 {
-					thread.Thinker.messages[0] = Message{Role: "system", Content: thread.Thinker.rebuildPrompt("")}
+					thread.Thinker.setSystemPrompt(thread.Thinker.rebuildPrompt(""))
 				}
 			}
 			tm.threads[oldID] = thread
@@ -2761,16 +2786,23 @@ func (tm *ThreadManager) renameNow(oldID, newID string) error {
 	return nil
 }
 
-// PauseAll pauses or resumes all child threads.
+// PauseAll pauses or resumes every thread below this manager, at any depth.
 func (tm *ThreadManager) PauseAll(paused bool) {
 	tm.mu.RLock()
 	all := make([]*Thinker, 0, len(tm.threads))
+	var children []*ThreadManager
 	for _, thread := range tm.threads {
 		all = append(all, thread.Thinker)
+		if thread.Children != nil {
+			children = append(children, thread.Children)
+		}
 	}
 	tm.mu.RUnlock()
 	for _, t := range all {
-		_ = t.mutateRuntime(func() error { t.paused = paused; t.publishRuntimeStatus(); return nil })
+		_ = t.mutateRuntime(func() error { t.applyPaused(paused); return nil })
+	}
+	for _, child := range children {
+		child.PauseAll(paused)
 	}
 }
 
@@ -2802,6 +2834,9 @@ func (tm *ThreadManager) cleanupThreadInstance(id string, expected *Thinker) {
 		completionReason = thread.Realtime.completionCloseReason()
 	}
 	unregisterAudioBridge(id, completionReason)
+	if thread != nil {
+		discardCarriedAudio(thread.audioOut)
+	}
 	if thread != nil && thread.Realtime != nil {
 		thread.reportRealtimeTermination()
 	}

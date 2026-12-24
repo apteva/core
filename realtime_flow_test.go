@@ -337,11 +337,11 @@ func TestRealtimeOutputDurationLimitIsExplicitAndBounded(t *testing.T) {
 	// Initialize the production failure lane without starting its consumer.
 	rt.audioLane.active.Store(true)
 	defer rt.audioLane.active.Store(false)
-	for i := 0; i < 1000; i++ {
+	for i := 0; i < 7000; i++ {
 		rt.forwardRealtimeAudio(RealtimeEvent{Type: RealtimeEventAudioOut, ItemID: "long", Audio: make([]byte, 960)}, 1)
 	}
 	pending, _, _ := rt.delivery.snapshot()
-	if pending > 15*realtimePCMBytesPerSecond {
+	if pending > 121*realtimePCMBytesPerSecond {
 		t.Fatal("unbounded output", pending)
 	}
 	select {

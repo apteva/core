@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,9 +38,7 @@ type OpenAINativeProvider struct {
 	builtinConfigs         map[string]BuiltinToolConfig
 	imageGeneration        *ImageGenerationConfig
 	reasoning              ReasoningSettings
-	tokenMu                sync.RWMutex
-	refreshMu              sync.Mutex
-	lastTokenRefresh       time.Time
+	sessionStateMu         sync.Mutex
 	cacheStateMu           sync.Mutex
 	cacheState             *openAIPromptCacheState
 }
@@ -165,22 +165,17 @@ func (p *OpenAINativeProvider) WithReasoning(settings ReasoningSettings) LLMProv
 
 func (p *OpenAINativeProvider) clone() *OpenAINativeProvider {
 	cacheState := p.promptCacheState()
-	p.tokenMu.RLock()
-	apiKey := p.apiKey
-	lastRefresh := p.lastTokenRefresh
-	accountID := p.accountID
-	p.tokenMu.RUnlock()
 	return &OpenAINativeProvider{
-		name: p.name, apiKey: apiKey, responsesURL: p.responsesURL,
+		name: p.name, apiKey: p.apiKey, responsesURL: p.responsesURL,
 		forceStoreFalse: p.forceStoreFalse, sessionProfile: p.sessionProfile,
-		sessionState: p.sessionState, runtimeTokenURL: p.runtimeTokenURL,
-		serverAPIKey: p.serverAPIKey, accountID: accountID, serviceTier: p.serviceTier,
+		sessionState: p.session(), runtimeTokenURL: p.runtimeTokenURL,
+		serverAPIKey: p.serverAPIKey, accountID: p.accountID, serviceTier: p.serviceTier,
 		serviceTierUnsupported: p.serviceTierUnsupported, models: p.models,
 		modelCapabilities: cloneModelCapabilitiesMap(p.modelCapabilities),
 		builtinTools:      append([]string(nil), p.builtinTools...), reasoning: p.reasoning,
-		imageGeneration:  cloneImageGenerationConfig(p.imageGeneration),
-		builtinConfigs:   cloneBuiltinConfigs(p.builtinConfigs),
-		lastTokenRefresh: lastRefresh, cacheState: cacheState,
+		imageGeneration: cloneImageGenerationConfig(p.imageGeneration),
+		builtinConfigs:  cloneBuiltinConfigs(p.builtinConfigs),
+		cacheState:      cacheState,
 	}
 }
 
@@ -194,21 +189,11 @@ func (p *OpenAINativeProvider) promptCacheState() *openAIPromptCacheState {
 }
 
 func (p *OpenAINativeProvider) token() string {
-	if p.sessionState != nil {
-		return p.sessionState.snapshot().AccessToken
-	}
-	p.tokenMu.RLock()
-	defer p.tokenMu.RUnlock()
-	return p.apiKey
+	return p.currentSessionSnapshot().AccessToken
 }
 
 func (p *OpenAINativeProvider) account() string {
-	if p.sessionState != nil {
-		return p.sessionState.snapshot().AccountID
-	}
-	p.tokenMu.RLock()
-	defer p.tokenMu.RUnlock()
-	return p.accountID
+	return p.currentSessionSnapshot().AccountID
 }
 
 func (p *OpenAINativeProvider) requestReasoning(model string) *oaiReasoning {
@@ -246,6 +231,9 @@ func (p *OpenAINativeProvider) requestReasoning(model string) *oaiReasoning {
 	} else {
 		effort = modelReasoningEffort(model, effort)
 	}
+	if effort == "" {
+		return nil
+	}
 	out := &oaiReasoning{Effort: effort}
 	if level != ReasoningNone && summariesSupported {
 		out.Summary = p.reasoningSummaryMode()
@@ -275,34 +263,72 @@ func (p *OpenAINativeProvider) requestedReasoningEffort(level ReasoningLevel, mo
 	return openAIReasoningEffort(level, p.Name(), model)
 }
 
+// openAIReasoningEffort maps an agent reasoning level to an effort the model
+// accepts, or "" to send no reasoning control: OpenAI rejects a request whose
+// effort the model does not know.
 func openAIReasoningEffort(level ReasoningLevel, providerName, model string) string {
-	switch normalizeReasoningLevel(level) {
-	case ReasoningNone:
-		return "none"
-	case ReasoningMinimal:
-		if openAIModelSupportsXHigh(model) || providerName == "openai-codex" {
-			return "low"
-		}
-		return "minimal"
-	case ReasoningLow:
-		return "low"
-	case ReasoningMedium:
-		return "medium"
-	case ReasoningHigh:
-		return "high"
-	case ReasoningXHigh, ReasoningMax, ReasoningUltra, ReasoningPersistent:
-		if openAIModelSupportsXHigh(model) || providerName == "openai-codex" {
-			return "xhigh"
-		}
-		return "high"
-	default:
+	level = normalizeReasoningLevel(level)
+	if level == ReasoningAuto {
 		return ""
 	}
+	efforts := openAIModelEfforts(model)
+	if providerName == "openai-codex" {
+		// Codex model catalogs carry their own effort list; this covers a
+		// model the catalog did not describe.
+		efforts = []string{"none", "low", "medium", "high", "xhigh"}
+		if openAIModelVersion(model) >= 6 {
+			efforts = efforts[1:]
+		}
+	}
+	if len(efforts) == 0 {
+		return ""
+	}
+	if level == ReasoningMinimal && !slices.Contains(efforts, "minimal") {
+		level = ReasoningLow // not "none", the next one down
+	}
+	caps := ModelCapabilities{}
+	for _, effort := range efforts {
+		caps.SupportedReasoningLevels = append(caps.SupportedReasoningLevels, ModelReasoningCapability{Effort: effort})
+	}
+	return reasoningEffortForCapabilities(caps, level.String())
 }
 
-func openAIModelSupportsXHigh(model string) bool {
+// openAIModelVersion reads the version out of a GPT model ID: 5.4 for
+// gpt-5.4-mini. It returns 0 for other names.
+func openAIModelVersion(model string) float64 {
+	rest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-")
+	if !ok {
+		return 0
+	}
+	number, _, _ := strings.Cut(rest, "-")
+	version, err := strconv.ParseFloat(number, 64)
+	if err != nil {
+		return 0
+	}
+	return version
+}
+
+// openAIModelEfforts lists the reasoning efforts a model accepts on the public
+// API, from its model page. It is empty for a model that does not reason.
+// https://developers.openai.com/api/docs/guides/reasoning
+func openAIModelEfforts(model string) []string {
 	model = strings.ToLower(strings.TrimSpace(model))
-	return strings.Contains(model, "gpt-5.5") || strings.Contains(model, "gpt-6.1-sol")
+	switch version := openAIModelVersion(model); {
+	case strings.HasPrefix(model, "gpt-3"), strings.HasPrefix(model, "gpt-4"), strings.Contains(model, "chat-latest"):
+		return nil
+	case version >= 6:
+		return []string{"low", "medium", "high", "xhigh", "max"}
+	case version >= 5.6:
+		return []string{"none", "low", "medium", "high", "xhigh", "max"}
+	case version >= 5.2:
+		return []string{"none", "low", "medium", "high", "xhigh"}
+	case version >= 5.1:
+		return []string{"none", "low", "medium", "high"}
+	case version >= 5:
+		return []string{"minimal", "low", "medium", "high"}
+	}
+	// o-series and names Core does not know.
+	return []string{"low", "medium", "high"}
 }
 
 // --- Responses API types ---
@@ -404,11 +430,38 @@ type oaiOutputItem struct {
 	EncryptedContent string `json:"encrypted_content,omitempty"`
 }
 
-const openAIResponsesStateProvider = "openai-responses"
+type oaiUsage struct {
+	InputTokens  int `json:"input_tokens"`
+	OutputTokens int `json:"output_tokens"`
+	InputDetails struct {
+		CachedTokens     int `json:"cached_tokens"`
+		CacheWriteTokens int `json:"cache_write_tokens"`
+	} `json:"input_tokens_details"`
+}
+
+func (u oaiUsage) tokens() TokenUsage {
+	return TokenUsage{
+		PromptTokens: u.InputTokens, CompletionTokens: u.OutputTokens,
+		CachedTokens: u.InputDetails.CachedTokens, CacheWriteTokens: u.InputDetails.CacheWriteTokens,
+	}
+}
+
+const (
+	openAIResponsesStateProvider = "openai-api-responses"
+	openAICodexStateProvider     = "openai-codex-responses"
+	// Core used to store both under this one name. Reasoning encrypted for one
+	// account cannot be read by the other, and nothing says which one wrote an
+	// old entry, so those turns are rebuilt from the structured history.
+	legacyOpenAIResponsesStateProvider = "openai-responses"
+)
 
 func (p *OpenAINativeProvider) Chat(ctx context.Context, messages []Message, model string, tools []NativeTool, onChunk func(string), onThinking func(string), onToolChunk func(string, string, string)) (ChatResponse, error) {
 	if p.refreshesBeforeRequest() {
-		_ = p.refreshRuntimeToken(ctx, false)
+		if err := p.refreshRuntimeToken(ctx, false); err != nil {
+			// The token at hand may still work; if not, the 401 below names
+			// the refresh problem.
+			logMsg("OPENAI-NATIVE", fmt.Sprintf("%s token refresh before request failed: %v", p.Name(), err))
+		}
 	}
 	// Convert messages to Responses API input items
 	input := p.buildInput(messages)
@@ -458,10 +511,7 @@ func (p *OpenAINativeProvider) Chat(ctx context.Context, messages []Message, mod
 	reqBody.PromptCacheKey = cacheHints.Key
 	reqBody.PromptCacheRetention = cacheHints.Retention
 
-	body, err := json.Marshal(reqBody)
-	if err != nil {
-		return ChatResponse{}, err
-	}
+	cacheState.dropRejectedReasoning(model, &reqBody)
 
 	// Log first tool for debugging
 	if len(apiTools) > 0 {
@@ -518,89 +568,81 @@ func (p *OpenAINativeProvider) Chat(ctx context.Context, messages []Message, mod
 		}
 		return result, err
 	}
-	resp, err := doRequest(body)
-	if err != nil {
-		return ChatResponse{}, err
-	}
-	if p.retriesAfterAuthError() && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && p.refreshRuntimeToken(ctx, true) == nil {
-		_ = resp.Body.Close()
-		resp, err = doRequest(body)
+	refreshed := false
+	var refreshErr error
+	for {
+		body, err := json.Marshal(reqBody)
 		if err != nil {
 			return ChatResponse{}, err
 		}
-	}
-
-	if resp.StatusCode != http.StatusOK {
-		respBody, _ := io.ReadAll(resp.Body)
+		resp, err := doRequest(body)
+		if err != nil {
+			return ChatResponse{}, err
+		}
+		if resp.StatusCode == http.StatusOK {
+			idleBody := newIdleReader(resp.Body, streamIdleTimeout(), func() {
+				logMsg("OPENAI-NATIVE", fmt.Sprintf("stream idle for %s on model=%s", streamIdleTimeout(), model))
+			})
+			defer idleBody.Close()
+			return stream(idleBody)
+		}
+		raw, _ := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-		if reqBody.ServiceTier != "" && unsupportedResponsesServiceTier(resp.StatusCode, string(respBody)) {
+		respBody := string(raw)
+		if !refreshed && p.retriesAfterAuthError() && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			refreshed = true
+			if refreshErr = p.refreshRuntimeToken(ctx, true); refreshErr == nil {
+				continue
+			}
+		}
+		// Each option the endpoint does not take is dropped once.
+		dropped := ""
+		switch {
+		case reqBody.ServiceTier != "" && unsupportedResponsesServiceTier(resp.StatusCode, respBody):
+			dropped = "service tier " + reqBody.ServiceTier
 			p.disableServiceTier()
 			reqBody.ServiceTier = ""
-			retryBody, marshalErr := json.Marshal(reqBody)
-			if marshalErr != nil {
-				return ChatResponse{}, marshalErr
-			}
-			logMsg("OPENAI-NATIVE", fmt.Sprintf("service tier %q unsupported, retrying without it: %d %s", p.serviceTier, resp.StatusCode, string(respBody)))
-			resp, err = doRequest(retryBody)
-			if err != nil {
-				return ChatResponse{}, err
-			}
-			if p.retriesAfterAuthError() && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && p.refreshRuntimeToken(ctx, true) == nil {
-				_ = resp.Body.Close()
-				resp, err = doRequest(retryBody)
-				if err != nil {
-					return ChatResponse{}, err
-				}
-			}
-			if resp.StatusCode == http.StatusOK {
-				idleBody := newIdleReader(resp.Body, streamIdleTimeout(), func() {
-					logMsg("OPENAI-NATIVE", fmt.Sprintf("stream idle for %s on model=%s", streamIdleTimeout(), model))
-				})
-				defer idleBody.Close()
-				return stream(idleBody)
-			}
-			respBody, _ = io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-		}
-		if cacheHints.Key != "" && openAICacheHintsUnsupported(resp.StatusCode, string(respBody)) {
+		case reqBody.PromptCacheKey != "" && openAICacheHintsUnsupported(resp.StatusCode, respBody):
+			dropped = "cache hints"
 			cacheState.disable()
 			reqBody.PromptCacheKey = ""
 			reqBody.PromptCacheRetention = ""
-			retryBody, err := json.Marshal(reqBody)
-			if err != nil {
-				return ChatResponse{}, err
-			}
-			logMsg("OPENAI-NATIVE", fmt.Sprintf("cache hints unsupported, retrying without them: %d %s", resp.StatusCode, string(respBody)))
-			resp, err = doRequest(retryBody)
-			if err != nil {
-				return ChatResponse{}, err
-			}
-			if p.retriesAfterAuthError() && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && p.refreshRuntimeToken(ctx, true) == nil {
-				_ = resp.Body.Close()
-				resp, err = doRequest(retryBody)
-				if err != nil {
-					return ChatResponse{}, err
-				}
-			}
-			if resp.StatusCode == http.StatusOK {
-				idleBody := newIdleReader(resp.Body, streamIdleTimeout(), func() {
-					logMsg("OPENAI-NATIVE", fmt.Sprintf("stream idle for %s on model=%s", streamIdleTimeout(), model))
-				})
-				defer idleBody.Close()
-				return stream(idleBody)
-			}
-			respBody, _ = io.ReadAll(resp.Body)
-			_ = resp.Body.Close()
+		case reqBody.Reasoning != nil && reqBody.Reasoning.Summary != "" && openAIReasoningOptionRejected(resp.StatusCode, respBody, "summar"):
+			dropped = "reasoning summary"
+			cacheState.rejectReasoning(model, *reqBody.Reasoning, &oaiReasoning{Effort: reqBody.Reasoning.Effort})
+			cacheState.dropRejectedReasoning(model, &reqBody)
+		case reqBody.Reasoning != nil && openAIReasoningOptionRejected(resp.StatusCode, respBody, "effort"):
+			dropped = "reasoning effort " + reqBody.Reasoning.Effort
+			cacheState.rejectReasoning(model, *reqBody.Reasoning, nil)
+			reqBody.Reasoning = nil
 		}
-		logMsg("OPENAI-NATIVE", fmt.Sprintf("ERROR %d: %s", resp.StatusCode, string(respBody)))
-		return ChatResponse{}, fmt.Errorf("OpenAI Responses API error %d: %s", resp.StatusCode, string(respBody))
+		if dropped != "" {
+			logMsg("OPENAI-NATIVE", fmt.Sprintf("%s unsupported, retrying without it: %d %s", dropped, resp.StatusCode, respBody))
+			refreshed = false
+			continue
+		}
+		logMsg("OPENAI-NATIVE", fmt.Sprintf("ERROR %d: %s", resp.StatusCode, respBody))
+		apiErr := fmt.Errorf("OpenAI Responses API error %d: %s", resp.StatusCode, respBody)
+		if refreshErr != nil {
+			apiErr = fmt.Errorf("%w (token refresh failed: %v)", apiErr, refreshErr)
+		}
+		return ChatResponse{}, apiErr
 	}
+}
 
-	idleBody := newIdleReader(resp.Body, streamIdleTimeout(), func() {
-		logMsg("OPENAI-NATIVE", fmt.Sprintf("stream idle for %s on model=%s", streamIdleTimeout(), model))
-	})
-	defer idleBody.Close()
-	return stream(idleBody)
+// openAIReasoningOptionRejected reports a client error about one reasoning
+// option. OpenAI names it as reasoning.effort or reasoning.summary.
+func openAIReasoningOptionRejected(status int, body, option string) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnprocessableEntity {
+		return false
+	}
+	body = strings.ToLower(body)
+	for _, name := range []string{"reasoning." + option, "reasoning_" + option, "reasoning " + option} {
+		if strings.Contains(body, name) {
+			return true
+		}
+	}
+	return option == "effort" && strings.Contains(body, "'reasoning'")
 }
 
 func (p *OpenAINativeProvider) buildAPITools(_ string, tools []NativeTool) []any {
@@ -621,27 +663,31 @@ func (p *OpenAINativeProvider) buildAPITools(_ string, tools []NativeTool) []any
 	return apiTools
 }
 
+// runtimeTokenRefreshTimeout bounds one refresh through the local server, as
+// other requests wait for it.
+const runtimeTokenRefreshTimeout = 30 * time.Second
+
 func (p *OpenAINativeProvider) refreshRuntimeToken(ctx context.Context, force bool) error {
 	if p.runtimeTokenURL == "" || p.serverAPIKey == "" {
 		return nil
 	}
-	before := p.currentSessionSnapshot()
-	if p.sessionState != nil {
-		p.sessionState.refreshMu.Lock()
-		defer p.sessionState.refreshMu.Unlock()
-	} else {
-		p.refreshMu.Lock()
-		defer p.refreshMu.Unlock()
+	session := p.session()
+	before := session.snapshot()
+	select {
+	case session.refreshing <- struct{}{}:
+		defer func() { <-session.refreshing }()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	if force {
-		current := p.currentSessionSnapshot()
-		changed := current.AccessToken != before.AccessToken
-		generationChanged := p.sessionState != nil && current.RefreshGeneration != before.RefreshGeneration
-		recent := p.sessionState == nil && !current.LastTokenRefresh.IsZero() && time.Since(current.LastTokenRefresh) < time.Second
-		if changed || generationChanged || recent {
-			return nil
-		}
+	// Another request may have refreshed it while this one waited. After a
+	// rejected token, only a different one or a forced refresh counts.
+	current := session.snapshot()
+	if current.AccessToken != before.AccessToken || current.ForcedGeneration != before.ForcedGeneration ||
+		!force && current.RefreshGeneration != before.RefreshGeneration {
+		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, runtimeTokenRefreshTimeout)
+	defer cancel()
 	url := p.runtimeTokenURL
 	if force {
 		url += "?force=1"
@@ -678,22 +724,15 @@ func (p *OpenAINativeProvider) refreshRuntimeToken(ctx context.Context, force bo
 	if p.sessionProfile != nil && p.sessionProfile.validateRuntimeProvider && payload.Provider != "" && payload.Provider != p.Name() {
 		return fmt.Errorf("runtime token refresh returned provider %q, want %q", payload.Provider, p.Name())
 	}
-	if p.sessionState != nil {
-		p.sessionState.updateFromRuntimeToken(responsesRuntimeToken{
-			AccessToken: payload.AccessToken, AccountID: payload.AccountID,
-			AccountEmail: payload.AccountEmail, UserID: payload.UserID,
-			PrincipalType: payload.PrincipalType, PrincipalID: payload.PrincipalID,
-			BaseURL: payload.BaseURL,
-		}, p.sessionProfile != nil && p.sessionProfile.replaceIdentityOnRefresh)
-		return nil
+	if p.sessionProfile == nil || !p.sessionProfile.endpointFromRuntimeToken {
+		payload.BaseURL = ""
 	}
-	p.tokenMu.Lock()
-	p.apiKey = payload.AccessToken
-	if strings.TrimSpace(payload.AccountID) != "" {
-		p.accountID = strings.TrimSpace(payload.AccountID)
-	}
-	p.lastTokenRefresh = time.Now()
-	p.tokenMu.Unlock()
+	session.updateFromRuntimeToken(responsesRuntimeToken{
+		AccessToken: payload.AccessToken, AccountID: payload.AccountID,
+		AccountEmail: payload.AccountEmail, UserID: payload.UserID,
+		PrincipalType: payload.PrincipalType, PrincipalID: payload.PrincipalID,
+		BaseURL: payload.BaseURL,
+	}, p.sessionProfile != nil && p.sessionProfile.replaceIdentityOnRefresh, force)
 	return nil
 }
 
@@ -816,15 +855,18 @@ func (p *OpenAINativeProvider) buildInput(messages []Message) []oaiInputItem {
 
 		// Regular user/assistant message
 		role := m.Role
-		if role == "assistant" {
-			role = "assistant"
-		}
 
 		if m.HasParts() {
 			logMsg("OPENAI-NATIVE", fmt.Sprintf("message with %d parts (role=%s)", len(m.Parts), m.Role))
-			var blocks []oaiContentBlock
+			// Assistant messages take output_text only. An image that belongs
+			// to one goes into a user message right after it.
+			textType := "input_text"
+			if role == "assistant" {
+				textType = "output_text"
+			}
+			var blocks, images []oaiContentBlock
 			if m.Content != "" {
-				blocks = append(blocks, oaiContentBlock{Type: "input_text", Text: m.Content})
+				blocks = append(blocks, oaiContentBlock{Type: textType, Text: m.Content})
 			}
 			for _, part := range m.Parts {
 				logMsg("OPENAI-NATIVE", fmt.Sprintf("  part type=%s", part.Type))
@@ -833,11 +875,16 @@ func (p *OpenAINativeProvider) buildInput(messages []Message) []oaiInputItem {
 					// Empty text uses omitempty on the wire, leaving an invalid
 					// input_text block without its required text property.
 					if part.Text != "" {
-						blocks = append(blocks, oaiContentBlock{Type: "input_text", Text: part.Text})
+						blocks = append(blocks, oaiContentBlock{Type: textType, Text: part.Text})
 					}
 				case "image_url":
 					if part.ImageURL != nil {
-						blocks = append(blocks, oaiContentBlock{Type: "input_image", ImageURL: part.ImageURL.URL, Detail: "high"})
+						image := oaiContentBlock{Type: "input_image", ImageURL: part.ImageURL.URL, Detail: "high"}
+						if role == "assistant" {
+							images = append(images, image)
+						} else {
+							blocks = append(blocks, image)
+						}
 					}
 				case "audio_url", "input_audio":
 					// OpenAI Responses API does not support audio input — skip silently
@@ -845,6 +892,10 @@ func (p *OpenAINativeProvider) buildInput(messages []Message) []oaiInputItem {
 			}
 			if len(blocks) > 0 {
 				items = append(items, oaiInputItem{Type: "message", Role: role, Content: blocks})
+			}
+			if len(images) > 0 {
+				images = append([]oaiContentBlock{{Type: "input_text", Text: "[images from the assistant message above]"}}, images...)
+				items = append(items, oaiInputItem{Type: "message", Role: "user", Content: images})
 			}
 		} else if m.Content != "" {
 			items = append(items, oaiInputItem{Type: "message", Role: role, Content: m.Content})
@@ -892,6 +943,7 @@ func (p *OpenAINativeProvider) streamResponseReady(body io.Reader, onChunk func(
 		return nil
 	}
 	var providerItems []json.RawMessage
+	var cutTools []string // calls the output limit cut off
 	completedStream := false
 
 	// Track pending items
@@ -1051,6 +1103,14 @@ streamLoop:
 							onToolChunk(pf.name, pf.id, argsJSON)
 						}
 					}
+					if item.Status == "incomplete" {
+						cutTools = append(cutTools, pf.name)
+						delete(pendingFuncs, item.ID)
+						break
+					}
+					if strings.TrimSpace(argsJSON) == "" {
+						argsJSON = "{}"
+					}
 					if err := json.Unmarshal([]byte(argsJSON), &rawArgs); err != nil || rawArgs == nil || pf.id == "" || pf.name == "" {
 						return ChatResponse{}, fmt.Errorf("invalid OpenAI tool call %q arguments or identity", pf.id)
 					}
@@ -1108,14 +1168,7 @@ streamLoop:
 			var completed struct {
 				Response struct {
 					Output []oaiOutputItem `json:"output"`
-					Usage  struct {
-						InputTokens  int `json:"input_tokens"`
-						OutputTokens int `json:"output_tokens"`
-						InputDetails struct {
-							CachedTokens     int `json:"cached_tokens"`
-							CacheWriteTokens int `json:"cache_write_tokens"`
-						} `json:"input_tokens_details"`
-					} `json:"usage"`
+					Usage  oaiUsage        `json:"usage"`
 				} `json:"response"`
 			}
 			json.Unmarshal([]byte(data), &completed)
@@ -1124,10 +1177,7 @@ streamLoop:
 					return ChatResponse{}, err
 				}
 			}
-			usage.PromptTokens = completed.Response.Usage.InputTokens
-			usage.CompletionTokens = completed.Response.Usage.OutputTokens
-			usage.CachedTokens = completed.Response.Usage.InputDetails.CachedTokens
-			usage.CacheWriteTokens = completed.Response.Usage.InputDetails.CacheWriteTokens
+			usage = completed.Response.Usage.tokens()
 			break streamLoop
 
 		case "response.failed", "response.incomplete", "error":
@@ -1142,6 +1192,7 @@ streamLoop:
 						Message string `json:"message"`
 					} `json:"error,omitempty"`
 					IncompleteDetails json.RawMessage `json:"incomplete_details,omitempty"`
+					Usage             oaiUsage        `json:"usage"`
 				} `json:"response,omitempty"`
 			}
 			_ = json.Unmarshal([]byte(data), &failed)
@@ -1150,6 +1201,26 @@ streamLoop:
 			}
 			if failed.Response.Error != nil {
 				return ChatResponse{}, fmt.Errorf("OpenAI stream %s (%s): %s", event.Type, failed.Response.Error.Code, failed.Response.Error.Message)
+			}
+			if event.Type == "response.incomplete" {
+				var details struct {
+					Reason string `json:"reason"`
+				}
+				_ = json.Unmarshal(failed.Response.IncompleteDetails, &details)
+				switch details.Reason {
+				case "max_output_tokens":
+					for _, call := range toolCalls {
+						cutTools = append(cutTools, call.Name)
+					}
+					for _, call := range pendingFuncs {
+						cutTools = append(cutTools, call.name)
+					}
+					return ChatResponse{}, &outputTruncatedError{Provider: p.Name(), Reason: details.Reason, Tools: cutTools, Partial: ChatResponse{
+						Text: full.String(), Reasoning: fullReasoning.String(), GeneratedFiles: generatedFiles, Usage: failed.Response.Usage.tokens(),
+					}}
+				case "content_filter":
+					return ChatResponse{}, &responseBlockedError{Provider: p.Name(), Reason: details.Reason}
+				}
 			}
 			return ChatResponse{}, fmt.Errorf("OpenAI stream %s: %s", event.Type, strings.TrimSpace(string(failed.Response.IncompleteDetails)))
 		}

@@ -518,7 +518,7 @@ func appendGoogleTranscript(current, update string) string {
 
 func (s *googleRealtimeSession) readLoop() {
 	for {
-		data, op, err := wsutil.ReadServerData(s.conn)
+		data, op, err := readRealtimeServerData(s.conn, s.enqueueFrame)
 		if err != nil {
 			select {
 			case <-s.done:

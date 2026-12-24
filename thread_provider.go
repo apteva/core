@@ -185,9 +185,7 @@ func (thread *Thread) applyProviderPool(pool *ProviderPool, inherited LLMProvide
 		t.provider = selectThreadProvider(pool, t.providerPin, inherited, t.builtinScope)
 		thread.nativeToolDocs.Store(poolSupportsNativeTools(pool))
 		if t.rebuildPrompt != nil && len(t.messages) > 0 {
-			if prompt := t.rebuildPrompt(""); prompt != t.messages[0].Content {
-				t.messages[0] = Message{Role: "system", Content: prompt}
-			}
+			t.setSystemPrompt(t.rebuildPrompt(""))
 		}
 		t.resetPromptCache("provider_changed")
 		t.publishContextStatus()

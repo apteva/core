@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -154,6 +155,8 @@ func (h *memoryHistory) excerptPass(ctx context.Context) (int, error) {
 	// changed, not on every pass.
 	var excerpted map[string]bool
 	stored := 0
+	failures := 0     // backend failures in a row
+	var failure error // the first thread that could not be finished
 	for _, thread := range threads {
 		info, err := os.Lstat(filepath.Join(h.dir, thread+".jsonl"))
 		if err != nil {
@@ -182,20 +185,34 @@ func (h *memoryHistory) excerptPass(ctx context.Context) (int, error) {
 			}
 			return true
 		}, 0)
-		if err != nil {
-			return stored, err
+		if err == nil {
+			for _, passage := range buildExcerptPassages(fresh) {
+				added, storeErr := h.storeExcerpt(ctx, thread, passage)
+				if storeErr != nil {
+					err = storeErr
+					if failures++; failures >= memoryBackfillMaxFailures || errors.Is(err, errEmbeddingPaused) {
+						break
+					}
+					continue
+				}
+				failures = 0
+				if added {
+					stored++
+				}
+			}
 		}
-		for _, passage := range buildExcerptPassages(fresh) {
-			added, err := h.storeExcerpt(ctx, thread, passage)
-			if err != nil {
-				// Usually the embedding backend. Nothing of this thread is marked
-				// seen, so the next pass reads the same history again; passages
-				// already stored are recognised by their ids.
-				return stored, err
+		if err != nil {
+			// Usually the embedding backend. Nothing of this thread is marked
+			// seen, so the next pass reads the same history again; passages
+			// already stored are recognised by their ids. One passage the
+			// backend fails on must not hold up the other threads.
+			if failure == nil {
+				failure = err
 			}
-			if added {
-				stored++
+			if ctx.Err() != nil || errors.Is(err, errEmbeddingPaused) || failures >= memoryBackfillMaxFailures {
+				break
 			}
+			continue
 		}
 		if len(fresh) > 0 {
 			for _, entry := range fresh {
@@ -217,7 +234,7 @@ func (h *memoryHistory) excerptPass(ctx context.Context) (int, error) {
 			return stored, err
 		}
 	}
-	return stored, nil
+	return stored, failure
 }
 
 func (h *memoryHistory) storeExcerpt(ctx context.Context, thread string, passage excerptPassage) (bool, error) {
@@ -230,7 +247,13 @@ func (h *memoryHistory) storeExcerpt(ctx context.Context, thread string, passage
 	// An excerpt is only useful with a vector, so unlike other writers this
 	// one waits for the backend. While the backend is paused the call returns
 	// at once and the pass ends.
-	embedding, err := h.store.embedGuarded(ctx, passage.text)
+	embedding, err := h.store.embedInBackground(ctx, passage.text)
+	var refusal *embeddingRefusal
+	if errors.As(err, &refusal) {
+		// The backend will not take this text later either.
+		logMsg("MEMORY", fmt.Sprintf("[%s] excerpt cannot be embedded: %v", thread, err))
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}

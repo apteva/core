@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -74,6 +75,10 @@ func NewSession(baseDir, threadID string) *Session {
 		archive:  NewToolResultArchive(baseDir, threadID),
 	}
 
+	if err := repairTornTail(path); err != nil {
+		logMsg("SESSION", fmt.Sprintf("[%s] repair the end of the history file: %v", threadID, err))
+	}
+
 	// Count existing lines
 	if f, err := os.Open(path); err == nil {
 		scanner := bufio.NewScanner(f)
@@ -129,7 +134,14 @@ func (s *Session) Append(entry SessionEntry) error {
 	_ = f.Chmod(0600)
 	defer f.Close()
 
+	before, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
 	if err := json.NewEncoder(f).Encode(entry); err != nil {
+		// Leave no partial line: the next entry would be glued to it and both
+		// would be unreadable.
+		_ = f.Truncate(before)
 		return err
 	}
 	if err := f.Sync(); err != nil {
@@ -137,6 +149,51 @@ func (s *Session) Append(entry SessionEntry) error {
 	}
 	s.count++
 	return nil
+}
+
+// repairTornTail makes the file end with a complete line. A crash or a full
+// disk during a write can leave part of one. A last line that is a complete
+// entry only gets its newline; anything else was never saved, and is cut off.
+func repairTornTail(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0600)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer f.Close()
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil || size == 0 {
+		return err
+	}
+	const chunk = 64 << 10
+	var tail []byte
+	for start := size; start > 0; {
+		n := min(int64(chunk), start)
+		start -= n
+		buf := make([]byte, n, n+int64(len(tail)))
+		if _, err := f.ReadAt(buf, start); err != nil {
+			return err
+		}
+		if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
+			tail = append(buf[i+1:], tail...)
+			break
+		}
+		tail = append(buf, tail...)
+	}
+	if len(tail) == 0 {
+		return nil
+	}
+	if json.Valid(tail) {
+		_, err = f.WriteAt([]byte("\n"), size)
+	} else {
+		err = f.Truncate(size - int64(len(tail)))
+	}
+	if err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 // ArchiveToolResults stores each payload before it enters the in-memory
@@ -152,7 +209,7 @@ func (s *Session) ArchiveToolResults(msg Message) (Message, error) {
 		if !shouldArchiveToolResult(archived.ToolResults[i]) {
 			continue
 		}
-		result, err := s.archive.Archive(archived.ToolResults[i])
+		result, err := s.archive.ArchiveOrKeep(archived.ToolResults[i])
 		if err != nil {
 			return msg, err
 		}
@@ -177,7 +234,7 @@ func (s *Session) prepareEntryForDurability(entry SessionEntry) (SessionEntry, e
 		if !shouldArchiveToolResult(entry.ToolResults[i]) {
 			continue
 		}
-		result, err := s.archive.Archive(entry.ToolResults[i])
+		result, err := s.archive.ArchiveOrKeep(entry.ToolResults[i])
 		if err != nil {
 			return SessionEntry{}, err
 		}
@@ -282,7 +339,7 @@ func (s *Session) projectEntriesForModelLoad(entries []SessionEntry, toolResultB
 					archived.ContentIsPreview = false
 				}
 			} else {
-				archived, err = s.archive.Archive(original)
+				archived, err = s.archive.ArchiveOrKeep(original)
 			}
 			if err != nil {
 				archived = original
@@ -312,7 +369,7 @@ func (s *Session) archiveEntriesForDurability(entries []SessionEntry) ([]Session
 			if isToolResultSHA256(original.SHA256) && original.Content == "" && len(original.Images) == 0 && original.ContentIsPreview {
 				continue
 			}
-			archived, err := s.archive.Archive(original)
+			archived, err := s.archive.ArchiveOrKeep(original)
 			if err != nil {
 				return nil, false, fmt.Errorf("archive legacy tool result %q: %w", original.CallID, err)
 			}
@@ -425,10 +482,16 @@ func (s *Session) LoadTail(n int, toolResultBudget ...int) (messages []Message, 
 		}
 	}
 
-	// Filter to real messages only
+	// Filter to real messages only. Entries before the last summary are either
+	// covered by it or were already outside the model's window when it was
+	// written; the conversation continues after it.
 	var real []SessionEntry
 	for _, e := range entries {
-		if e.Role == "system" || e.Role == "_compacted" {
+		if e.Role == "_compacted" {
+			real = nil
+			continue
+		}
+		if e.Role == "system" {
 			continue
 		}
 		real = append(real, e)
@@ -653,10 +716,10 @@ func (s *Session) compact(keepRecent int, force bool, summarize func(text string
 	}
 
 	compactionEntries := s.projectEntriesForModelLoad(entries)
-	combined, realCount, _ := buildCompactionParts(compactionEntries, keepRecent)
-	compactPrefix := len(entries) - keepRecent
-	if compactPrefix < 0 {
-		compactPrefix = 0
+	combined, realCount, compactPrefix := buildCompactionInput(compactionEntries, keepRecent)
+	if compactPrefix == 0 {
+		s.mu.Unlock()
+		return
 	}
 	revision := s.revision
 	s.mu.Unlock()
@@ -712,19 +775,8 @@ func (s *Session) compact(keepRecent int, force bool, summarize func(text string
 		Timestamp: time.Now(),
 		Role:      "_compacted",
 		Summary:   summaryText,
-		OrigCount: realCount,
 	}
-	// Keep reference metadata independently of the model-written summary, so
-	// summarization cannot drop or rewrite opaque handles. No bytes are retained.
-	seenRefs := map[FileRef]bool{}
-	for _, entry := range entries[:compactPrefix] {
-		for _, part := range entry.Parts {
-			if part.Type == "file_ref" && part.FileRef != nil && !seenRefs[*part.FileRef] {
-				seenRefs[*part.FileRef] = true
-				compactedEntry.Parts = append(compactedEntry.Parts, cloneContentParts([]ContentPart{part})...)
-			}
-		}
-	}
+	compactedEntry.OrigCount, compactedEntry.Parts = compactedEntryDetails(entries[:compactPrefix])
 
 	// Rewrite file
 	newEntries := append([]SessionEntry{compactedEntry}, recent...)
@@ -761,7 +813,7 @@ func (s *Session) rewriteEntriesLocked(entries []SessionEntry) error {
 func (s *Session) archiveOriginalToolResults(entries []SessionEntry) error {
 	for _, entry := range entries {
 		for _, result := range entry.ToolResults {
-			if result.CallID == "" {
+			if result.CallID == "" || result.NotArchived {
 				continue
 			}
 			if result.SHA256 != "" || result.ArchiveRef != "" || result.ContentIsPreview {
@@ -781,7 +833,7 @@ func (s *Session) archiveOriginalToolResults(entries []SessionEntry) error {
 				result.SHA256 = original.SHA256
 				result.ArchiveRef = toolResultArchiveRef(original.SHA256)
 			}
-			if _, err := s.archive.Archive(result); err != nil {
+			if _, err := s.archive.ArchiveOrKeep(result); err != nil {
 				return fmt.Errorf("preserve original tool result %q: %w", result.CallID, err)
 			}
 		}
@@ -808,46 +860,63 @@ func (s *Session) readEntriesLocked() ([]SessionEntry, error) {
 	return entries, scanner.Err()
 }
 
-func buildCompactionParts(entries []SessionEntry, keepRecent int) (combined string, realCount int, recent []SessionEntry) {
-	entries = sanitizeLegacyDynamicEntries(entries)
-	if keepRecent < 1 {
-		keepRecent = 1
-	}
-	if keepRecent > len(entries) {
-		keepRecent = len(entries)
-	}
-	splitAt := len(entries) - keepRecent
-	old := entries[:splitAt]
-	recent = entries[splitAt:]
-
-	for _, e := range old {
-		if e.Role == "_compacted" {
-			combined += "[previous summary]\n" + excerptForCompaction(appendFileRefText(e.Summary, e.Parts), compactionInputMessagePreviewChars) + "\n"
-		} else if e.Role != "system" {
-			realCount++
-			combined += fmt.Sprintf("[%s]\n%s\n", e.Role, excerptForCompaction(appendFileRefText(e.Content, e.Parts), compactionInputMessagePreviewChars))
-			if len(e.ToolCalls) > 0 {
-				combined += "Tool calls:\n"
-				for _, call := range e.ToolCalls {
-					combined += fmt.Sprintf("- id=%s name=%s args=%v\n", call.ID, call.Name, call.Args)
-				}
-			}
-			if len(e.ToolResults) > 0 {
-				combined += "Tool results:\n"
-				for _, result := range e.ToolResults {
-					combined += fmt.Sprintf("- call_id=%s is_error=%v content:\n%s\n", result.CallID, result.IsError, excerptForCompaction(result.Content, toolResultContextPreviewChars))
-				}
-			}
+// buildCompactionInput renders the oldest entries for the summarizer. covered
+// is how many entries the text includes: only those may be replaced by the
+// summary. A long history is summarized over several compactions, each one
+// starting from the previous summary.
+func buildCompactionInput(entries []SessionEntry, keepRecent int) (combined string, realCount, covered int) {
+	limit := len(entries) - max(1, keepRecent)
+	var out strings.Builder
+	for covered < limit {
+		e := entries[covered]
+		text := compactionEntryText(e)
+		if out.Len() > 0 && out.Len()+len(text) > maxCompactionInputBytes {
+			break
 		}
-		if len(combined) >= maxCompactionInputBytes {
+		out.WriteString(validToolResultPrefix(text, maxCompactionInputBytes))
+		covered++
+	}
+	// Do not separate a call from its results.
+	for cut := max(0, covered); cut > 0; cut-- {
+		if len(entries[cut].ToolResults) == 0 {
+			covered = cut
 			break
 		}
 	}
-	if len(combined) > maxCompactionInputBytes {
-		combined = combined[:maxCompactionInputBytes]
+	for _, e := range entries[:max(0, covered)] {
+		if e.Role != "_compacted" && e.Role != "system" {
+			realCount++
+		}
 	}
+	return out.String(), realCount, max(0, covered)
+}
 
-	return combined, realCount, recent
+func compactionEntryText(e SessionEntry) string {
+	if e.Role == "_compacted" {
+		if e.Summary == "" {
+			return ""
+		}
+		// The earlier summary is all that is left of what it covers.
+		return "[previous summary]\n" + excerptForCompaction(appendFileRefText(e.Summary, e.Parts), maxCompactionInputBytes/2) + "\n"
+	}
+	if e.Role == "system" {
+		return ""
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "[%s]\n%s\n", e.Role, excerptForCompaction(appendFileRefText(e.Content, e.Parts), compactionInputMessagePreviewChars))
+	if len(e.ToolCalls) > 0 {
+		out.WriteString("Tool calls:\n")
+		for _, call := range e.ToolCalls {
+			fmt.Fprintf(&out, "- id=%s name=%s args=%v\n", call.ID, call.Name, call.Args)
+		}
+	}
+	if len(e.ToolResults) > 0 {
+		out.WriteString("Tool results:\n")
+		for _, result := range e.ToolResults {
+			fmt.Fprintf(&out, "- call_id=%s is_error=%v content:\n%s\n", result.CallID, result.IsError, excerptForCompaction(result.Content, toolResultContextPreviewChars))
+		}
+	}
+	return out.String()
 }
 
 func sanitizeLegacyDynamicEntries(entries []SessionEntry) []SessionEntry {

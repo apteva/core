@@ -454,6 +454,7 @@ const (
 	RealtimeEventAudioOut             RealtimeEventType = "audio_out"         // PCM chunk
 	RealtimeEventTranscriptInput      RealtimeEventType = "transcript_input"  // user said
 	RealtimeEventTranscriptOutput     RealtimeEventType = "transcript_output" // model said
+	RealtimeEventInputTranscriptLost  RealtimeEventType = "input_transcript_lost"
 	RealtimeEventToolCall             RealtimeEventType = "tool_call"
 	RealtimeEventToolCallCancelled    RealtimeEventType = "tool_call_cancelled"
 	RealtimeEventResponseStarted      RealtimeEventType = "response_started"
@@ -519,6 +520,8 @@ type RealtimeEvent struct {
 	AudioStartMS      int
 	AudioEndMS        int
 	Usage             RealtimeUsage
+	ResponseStatus    string // RealtimeEventResponseDone; empty means completed
+	ResponseError     string // provider's reason for a response that did not complete
 	DroppedAudio      uint64
 	PlaybackID        string // application audio identity; independent of transcript grouping
 	AudioSilence      bool   // provider-neutral PCM voice observation

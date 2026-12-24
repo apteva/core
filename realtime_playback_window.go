@@ -109,7 +109,6 @@ func (w *realtimePlaybackWindow) reserve(g int64, item string, n, end int) bool 
 // The writer continues flushing interruption/state controls while waiting for
 // playback progress. The reader and provider audio lane remain independent.
 func (s *realtimeBridgeSocket) writeFlowControlledAudio(ctx context.Context, f RealtimeAudioFrame, controls func() error) (int, error) {
-	started := time.Now()
 	frameBytes := len(f.Audio)
 	if s.window.enabled() {
 		frameBytes = defaultMediaRate(s.window.bytesPerSecond) / 50
@@ -124,7 +123,7 @@ func (s *realtimeBridgeSocket) writeFlowControlledAudio(ctx context.Context, f R
 	}
 	startBytes := endBytes - len(f.Audio)
 	offset := 0
-	waitingSince := time.Now()
+	waitingSince := time.Now() // restarts with every part the renderer lets through
 	for offset < len(f.Audio) {
 		if err := ctx.Err(); err != nil {
 			return offset, context.Cause(ctx)
@@ -137,7 +136,7 @@ func (s *realtimeBridgeSocket) writeFlowControlledAudio(ctx context.Context, f R
 		}
 		end := min(offset+frameBytes, len(f.Audio))
 		if !s.window.reserve(f.SessionGeneration, f.ItemID, end-offset, startBytes+end) {
-			if time.Since(started) > realtimeOutputBufferDuration {
+			if time.Since(waitingSince) > realtimeOutputStallLimit {
 				return offset, fmt.Errorf("renderer playback progress timed out")
 			}
 			timer := time.NewTimer(5 * time.Millisecond)

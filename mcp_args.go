@@ -2,6 +2,8 @@ package core
 
 import (
 	"encoding/json"
+	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -27,37 +29,66 @@ func mcpArgumentsFromStrings(args map[string]string, inputSchema ...map[string]a
 	return out
 }
 
+// coerceMCPArgBySchema converts a string argument to the first type its schema
+// allows that the text fits.
 func coerceMCPArgBySchema(v string, prop any) (any, bool) {
-	p, ok := prop.(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	types := schemaTypes(p["type"])
+	types := propertyTypes(prop)
 	for _, typ := range types {
 		switch typ {
 		case "boolean":
-			b, ok := parseBoolString(v)
-			return b, ok
+			if b, ok := parseBoolString(v); ok {
+				return b, true
+			}
 		case "integer":
 			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 			if err == nil {
 				return n, true
 			}
 		case "number":
+			// ParseFloat reads "NaN" and "Infinity", which JSON cannot carry.
 			n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-			if err == nil {
+			if err == nil && !math.IsNaN(n) && !math.IsInf(n, 0) {
 				return n, true
 			}
 		case "array", "object":
 			var parsed any
-			if json.Unmarshal([]byte(v), &parsed) == nil {
+			if json.Unmarshal([]byte(v), &parsed) != nil {
+				continue
+			}
+			_, isArray := parsed.([]any)
+			_, isObject := parsed.(map[string]any)
+			if parsed == nil || isArray && typ == "array" || isObject && typ == "object" {
 				return parsed, true
 			}
 		case "string":
 			return v, true
 		}
 	}
+	if strings.TrimSpace(v) == "null" && slices.Contains(types, "null") {
+		return nil, true
+	}
 	return nil, false
+}
+
+// propertyTypes lists the types a property allows, in schema order. Generated
+// schemas often write a nullable or mixed type as anyOf or oneOf branches
+// instead of a type list.
+func propertyTypes(prop any) []string {
+	p, ok := prop.(map[string]any)
+	if !ok {
+		return nil
+	}
+	types := schemaTypes(p["type"])
+	if len(types) > 0 {
+		return types
+	}
+	for _, key := range []string{"anyOf", "oneOf"} {
+		branches, _ := p[key].([]any)
+		for _, branch := range branches {
+			types = append(types, propertyTypes(branch)...)
+		}
+	}
+	return types
 }
 
 func schemaTypes(raw any) []string {

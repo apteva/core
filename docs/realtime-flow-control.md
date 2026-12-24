@@ -41,12 +41,22 @@ and failed from the external WebSocket's own connection state.
 
 ## Output bursts and renderer capacity
 
-Core buffers up to **15 seconds** of pending canonical PCM16/24 kHz output,
-including the public output channel and in-flight bridge frame. A full channel
-alone does not cancel speech. Deferred output remains ordered. The same bound
-also limits queue age; sustained exhaustion produces an explicit failure and
-session recovery, without cancelling backend work. This is not a guarantee that
-an arbitrarily slow renderer can play unlimited generated speech.
+Providers generate speech several times faster than it plays, so most of a long
+answer waits in Core. Core buffers up to **120 seconds** of pending output
+(about 5.8 MB of canonical PCM16/24 kHz), including the public output channel and
+in-flight bridge frame. A full channel alone does not cancel speech. Deferred
+output remains ordered.
+
+Two limits produce an explicit failure and session recovery, without cancelling
+backend work:
+
+- `output_duration_limit`: more than 120 seconds are pending.
+- `output_age_limit`: audio is waiting and the renderer has neither taken nor
+  played any for **15 seconds**. Time in the queue alone is not a failure: the end
+  of a one-minute answer legitimately waits close to a minute.
+
+This is not a guarantee that an arbitrarily slow renderer can play unlimited
+generated speech. An interruption still discards the whole backlog at once.
 
 Existing clients retain their framing. Updated renderers opt in using
 `?audio_protocol=1`. The `X-Apteva-Audio-Session` contract includes
@@ -61,8 +71,9 @@ input/output budget information. Before expecting output, send:
 20–15000 ms. Omit it to retain legacy delivery behavior. When enabled, Core
 splits provider bursts into at most 20 ms transport frames and sends only within
 the advertised outstanding playback window. Core continues writing interruption
-and provider-state controls while waiting for playback progress. An unresponsive
-renderer has a bounded wait; Core does not wait indefinitely for credit.
+and provider-state controls while waiting for playback progress. A renderer that
+grants no credit for 15 seconds ends the bridge; each part it lets through
+restarts that wait.
 
 Each `audio.frame` metadata message carries `item_id`, `session_generation`,
 `audio_end_ms`, `response_id` and `silence`, immediately followed by its binary

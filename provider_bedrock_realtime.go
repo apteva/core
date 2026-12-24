@@ -30,10 +30,12 @@ type novaSession struct {
 	instructions  string
 	tools         []NativeTool
 	blocks        map[string]novaBlock
+	turn          int  // replies finished within the provider's completion
+	speaking      bool // a reply has started and its end was not reported yet
 	endOnce       sync.Once
 	endErr        error
 }
-type novaBlock struct{ role, stage string }
+type novaBlock struct{ role, stage, kind string }
 
 func openNova(ctx context.Context, p *voiceProvider, o RealtimeSessionOpts) (RealtimeSession, error) {
 	c := p.credentials
@@ -215,12 +217,40 @@ func (s *novaSession) readNova() {
 }
 
 type novaOutput struct {
-	CompletionID, ContentID, Role, Content, AdditionalModelFields, ToolUseID, ToolName, StopReason string
-	Details                                                                                        struct {
+	CompletionID, ContentID, Type, Role, Content, AdditionalModelFields, ToolUseID, ToolName, StopReason string
+	Details                                                                                              struct {
 		Delta struct {
 			Input, Output struct{ SpeechTokens, TextTokens int }
 		}
 	}
+}
+
+// One Nova completion can span the whole connection, so its identity alone
+// would make every reply look like the first one.
+func (s *novaSession) responseID(completion string) string {
+	if completion == "" || s.turn == 0 {
+		return completion
+	}
+	return fmt.Sprintf("%s/%d", completion, s.turn)
+}
+
+// Nova reports barge-in as an assistant text block holding {"interrupted":true}.
+func novaInterruptionMarker(content string) bool {
+	var marker struct{ Interrupted bool }
+	return strings.HasPrefix(strings.TrimSpace(content), "{") && json.Unmarshal([]byte(content), &marker) == nil && marker.Interrupted
+}
+
+func (s *novaSession) interrupted(ev RealtimeEvent) {
+	ev.Type = RealtimeEventSpeechStarted
+	s.emitControl(ev)
+	if !s.speaking {
+		return
+	}
+	// The cut reply gets no END_TURN of its own.
+	s.speaking = false
+	s.turn++
+	ev.Type, ev.ItemID, ev.ResponseStatus, ev.ResponseError = RealtimeEventResponseDone, "", "cancelled", "interrupted"
+	s.emitControl(ev)
 }
 
 func (s *novaSession) translateNova(data []byte) error {
@@ -229,25 +259,38 @@ func (s *novaSession) translateNova(data []byte) error {
 		return err
 	}
 	for kind, v := range envelope.Event {
-		ev := RealtimeEvent{ResponseID: v.CompletionID, ItemID: v.ContentID, ObservedAt: time.Now()}
+		ev := RealtimeEvent{ResponseID: s.responseID(v.CompletionID), ItemID: v.ContentID, ObservedAt: time.Now()}
 		switch kind {
 		case "completionStart":
 			ev.Type = RealtimeEventResponseStarted
+			s.turn, s.speaking = 0, false
+			ev.ResponseID = v.CompletionID
 		case "contentStart":
 			var fields struct{ GenerationStage string }
 			if v.AdditionalModelFields != "" {
 				_ = json.Unmarshal([]byte(v.AdditionalModelFields), &fields)
 			}
-			s.blocks[v.ContentID] = novaBlock{v.Role, fields.GenerationStage}
+			s.blocks[v.ContentID] = novaBlock{v.Role, fields.GenerationStage, v.Type}
 			continue
 		case "contentEnd":
+			block := s.blocks[v.ContentID]
 			delete(s.blocks, v.ContentID)
-			if v.StopReason != "INTERRUPTED" {
+			switch {
+			case v.StopReason == "INTERRUPTED":
+				s.interrupted(ev)
+				continue
+			case v.StopReason == "END_TURN" && (block.kind == "AUDIO" || v.Type == "AUDIO") && s.speaking:
+				// completionEnd may only arrive when the session closes; the end
+				// of the turn's audio is the per-reply boundary.
+				ev.Type, ev.ItemID = RealtimeEventResponseDone, ""
+				s.speaking = false
+				s.turn++ // ev already carries the identity of the finished reply
+			default:
 				continue
 			}
-			ev.Type = RealtimeEventSpeechStarted
 		case "audioOutput":
-			s.translate(&openaiRealtimeEvent{Type: "response.audio.delta", Delta: v.Content, ResponseID: v.CompletionID, ItemID: v.ContentID})
+			s.speaking = true
+			s.translate(&openaiRealtimeEvent{Type: "response.audio.delta", Delta: v.Content, ResponseID: ev.ResponseID, ItemID: v.ContentID})
 			continue
 		case "textOutput":
 			block := s.blocks[v.ContentID]
@@ -261,12 +304,22 @@ func (s *novaSession) translateNova(data []byte) error {
 			}
 			ev.Transcript = v.Content
 			ev.Final = true
+			if block.role != "USER" && novaInterruptionMarker(v.Content) {
+				ev.Transcript, ev.Final, ev.ItemID = "", false, ""
+				s.interrupted(ev)
+				continue
+			}
 		case "toolUse":
+			s.speaking = true
 			ev.Type = RealtimeEventToolCall
 			ev.ToolCallID = v.ToolUseID
 			ev.ToolName = v.ToolName
 			ev.ToolArgs = v.Content
 		case "completionEnd":
+			if !s.speaking && s.turn > 0 {
+				continue // every reply in this completion was already reported
+			}
+			s.speaking = false
 			ev.Type = RealtimeEventResponseDone
 		case "usageEvent":
 			in, out := v.Details.Delta.Input, v.Details.Delta.Output
