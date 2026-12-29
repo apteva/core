@@ -440,7 +440,7 @@ func (s *MCPServer) CallToolTyped(name string, args map[string]string, inputSche
 	return s.CallToolContext(context.Background(), name, args, inputSchema)
 }
 func (s *MCPServer) CallToolContext(ctx context.Context, name string, args map[string]string, inputSchema map[string]any) (ToolResponse, error) {
-	arguments := mcpArgumentsFromStrings(args, inputSchema)
+	arguments := mcpArguments(ctx, args, inputSchema)
 	result, err := s.callContext(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": arguments,

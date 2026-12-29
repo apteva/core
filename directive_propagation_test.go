@@ -427,6 +427,7 @@ func TestInheritedRefreshDoesNotWakeSleepingThread(t *testing.T) {
 		provider.responses = []ChatResponse{{Text: "Waiting.", ToolCalls: []NativeToolCall{{ID: "wait", Name: "pace", Args: map[string]string{"clear_wake": "true"}}}}}
 		parent := NewThinker("", provider, cfg)
 		defer parent.blobs.Close()
+		defer parent.Stop()
 		if err := parent.threads.SpawnWithOpts("chat", "", nil, SpawnOpts{InheritMain: true, DirectiveSuffix: "\n\n## Channel\nReply briefly.", APIManaged: true}); err != nil {
 			t.Fatal(err)
 		}

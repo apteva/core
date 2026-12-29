@@ -10,6 +10,8 @@ import (
 )
 
 type toolCall struct {
+	canonical         []byte
+	turn              *projectTurn
 	work              *ThreadWork     // immutable assignment revision at inference/queue admission
 	context           context.Context // optional call-owned cancellation, used by realtime
 	trace             *toolTrace
@@ -74,6 +76,7 @@ func executeTool(t *Thinker, call toolCall) {
 	launched := false
 	defer func() {
 		if !launched {
+			call.turn.release()
 			call.trace.finish("cancelled")
 		}
 	}()
@@ -125,7 +128,9 @@ func executeTool(t *Thinker, call toolCall) {
 	}
 
 	launched = true
+	turn := call.turn
 	go func() {
+		defer turn.release()
 		defer call.trace.finish("cancelled")
 		defer t.releaseToolSlot()
 		defer t.asyncToolsActive.Add(-1)
@@ -213,7 +218,11 @@ func executeTool(t *Thinker, call toolCall) {
 		} else {
 			var blocked error
 			if def.MCP {
-				blocked = t.checkRequiredAction(call)
+				if t.session.uncertain(call.Name, call.Args) {
+					blocked = fmt.Errorf("%s Automatic repeat blocked. Ask the operator to reconcile the original operation.", interruptedToolResult)
+				} else {
+					blocked = t.checkRequiredAction(call)
+				}
 				if blocked == nil {
 					blocked = t.checkMCPProgress(call)
 				}
@@ -225,12 +234,21 @@ func executeTool(t *Thinker, call toolCall) {
 				}
 			} else {
 				dispatchArgs := toolDispatchArgs(t, call)
+				if def.MCP && len(call.canonical) > 0 {
+					ctx = context.WithValue(ctx, canonicalInput{}, call.canonical)
+				}
 				if t.telemetry != nil && def.MCP {
-					typedArgs := mcpArgumentsFromStrings(dispatchArgs, def.InputSchema)
+					typedArgs := mcpArguments(ctx, dispatchArgs, def.InputSchema)
 					t.telemetry.Emit("tool.arguments", t.threadID, call.trace.data(newToolArgumentsData(call.NativeID, call.Name, "mcp_typed", typedArgs)))
 					t.telemetry.Emit("tool.dispatch", t.threadID, call.trace.data(map[string]any{"id": call.NativeID, "manifest_hash": call.manifestHash, "resolved": toolIdentity(def), "arguments": newToolArgumentsData(call.NativeID, call.Name, "dispatched", typedArgs)}))
 				}
 				resp = t.registry.dispatchDefinition(withMemoryCaller(ctx, t.threadID), def, dispatchArgs)
+				if def.MCP && resp.IsError && strings.Contains(resp.Text, interruptedToolResult) {
+					if err := t.session.flagUncertain(call.Name, call.Args, call.NativeID); err != nil {
+						logMsg("TOOL", "could not persist operation hold")
+						resp.Text += " Failed to save the operation hold."
+					}
+				}
 				if def.MCP && generation == t.toolGeneration.Load() {
 					t.recordMCPProgress(call, resp)
 					if !resp.IsError {

@@ -765,6 +765,7 @@ type APIEvent struct {
 type ToolHandler func(t *Thinker, calls []toolCall, consumed []string) (replies []string, toolNames []string, results []ToolResult)
 
 type Thinker struct {
+	projectTurn             *projectTurn
 	mcpRecovery             mcpRecovery
 	catalogSnapshotMu       sync.Mutex
 	catalogSnapshotRevision uint64
@@ -1643,8 +1644,6 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 	if memorySettings.Excerpts {
 		t.startMemoryExcerpts()
 	}
-	t.startMemoryBackfill()
-
 	t.publishRuntimeStatus()
 	t.publishContextStatus()
 	publishThreadInboxEvents(t.bus, "main", pendingPersistentEvents(t.mainInboxEvents))
@@ -2553,6 +2552,11 @@ func (t *Thinker) Run() {
 	default:
 	}
 	t.beginRuntime()
+	// An idle, constructed thinker need not own a background ticker. The
+	// parent maintains embeddings for all threads once its runtime starts.
+	if t.threadID == "main" {
+		t.startMemoryBackfill()
+	}
 	defer t.endRuntime()
 	t.workerMilestone("ready", "")
 	defer t.workerMilestone("finished", "cancelled")
@@ -2603,8 +2607,11 @@ func (t *Thinker) Run() {
 		return
 	}
 
+	defer func() { t.projectTurn.release() }()
 	emptyLLMResponses := 0
 	for {
+		t.projectTurn.release()
+		t.projectTurn = nil
 		t.applyRuntimeMutations()
 		// Pause / quit handling.
 		//
@@ -3015,6 +3022,12 @@ func (t *Thinker) Run() {
 			}
 			continue
 		}
+		turn, turnErr := acquireProjectTurn(runCtx, t.quit)
+		if turnErr != nil {
+			logMsg("RUN", "project turn unavailable: "+turnErr.Error())
+			return
+		}
+		t.projectTurn = turn
 		if t.telemetry != nil {
 			t.telemetry.Emit("execution.running", t.threadID, ExecutionPhaseData{ThreadID: t.threadID, Phase: string(ExecutionPhaseLLMStart), State: "running", Iteration: t.iteration, RequestID: workAtRequest.ID, Revision: workAtRequest.Revision, DelegationID: workAtRequest.DelegationID})
 		}
@@ -3195,7 +3208,7 @@ func (t *Thinker) Run() {
 		var calls []toolCall
 		if len(chatResp.ToolCalls) > 0 {
 			for _, ntc := range chatResp.ToolCalls {
-				calls = append(calls, toolCall{Name: ntc.Name, Args: ntc.Args, Raw: ntc.Name, NativeID: ntc.ID, work: cloneThreadWork(&workAtRequest)})
+				calls = append(calls, toolCall{Name: ntc.Name, Args: ntc.Args, canonical: ntc.CanonicalArgs, Raw: ntc.Name, NativeID: ntc.ID, work: cloneThreadWork(&workAtRequest)})
 			}
 		}
 		if t.work == nil {
@@ -3248,6 +3261,9 @@ func (t *Thinker) Run() {
 			}
 		}
 
+		// Waiting for an event or an approval consumes no turn slot.
+		t.projectTurn.release()
+		t.projectTurn = nil
 		// Inject results for inline-handled tools (pace, spawn, kill, etc.)
 		// so providers like Anthropic see matching tool_result for every tool_use
 		if len(inlineResults) > 0 {

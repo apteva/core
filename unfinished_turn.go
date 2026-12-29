@@ -90,6 +90,9 @@ func (s *Session) answerInterruptedCalls() error {
 	var results []ToolResult
 	for _, call := range entries[last].ToolCalls {
 		if call.ID != "" && !answered[call.ID] {
+			if err := s.flagUncertain(call.Name, call.Args, call.ID); err != nil {
+				return err
+			}
 			results = append(results, ToolResult{CallID: call.ID, ToolName: call.Name, Content: interruptedToolResult, IsError: true})
 		}
 	}

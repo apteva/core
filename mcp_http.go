@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strings"
@@ -386,12 +387,20 @@ func (s *MCPHTTPServer) CallToolTyped(name string, args map[string]string, input
 	return s.CallToolContext(context.Background(), name, args, inputSchema)
 }
 func (s *MCPHTTPServer) CallToolContext(ctx context.Context, name string, args map[string]string, inputSchema map[string]any) (ToolResponse, error) {
-	arguments := mcpArgumentsFromStrings(args, inputSchema)
+	arguments := mcpArguments(ctx, args, inputSchema)
+	// A transport failure after a write is not evidence that the remote
+	// operation failed. Preserve the uncertainty even if Core outlives Server.
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { sent.Store(true) }}
+	ctx = httptrace.WithClientTrace(ctx, trace)
 	result, _, err := s.callWithHeadersContext(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": arguments,
 	})
 	if err != nil {
+		if sent.Load() && (strings.HasPrefix(err.Error(), "http:") || strings.HasPrefix(err.Error(), "read:") || strings.HasPrefix(err.Error(), "decode:") || strings.HasPrefix(err.Error(), "HTTP 5")) {
+			return ToolResponse{}, fmt.Errorf("%s (%w)", interruptedToolResult, err)
+		}
 		return ToolResponse{}, err
 	}
 

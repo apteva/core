@@ -216,6 +216,15 @@ func readIntentQuery(query string) bool {
 // attached surface. Workers get Core/exact tools from toolAllowlist plus MCP
 // tools belonging to servers explicitly granted through mcp=.
 func (t *Thinker) toolAuthorized(name string) bool {
+	if t != nil && isolatedConversation(t.threadID) && name != "pace" && name != "search_tools" {
+		if t.registry == nil {
+			return false
+		}
+		def := t.registry.Get(name)
+		if def == nil || !def.MCP {
+			return false
+		}
+	}
 	if t == nil {
 		return false
 	}

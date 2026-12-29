@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"slices"
@@ -129,4 +130,38 @@ func parseBoolString(v string) (bool, bool) {
 	default:
 		return false, false
 	}
+}
+
+type canonicalInput struct{}
+
+// Keep provider-native scalar types when a tool accepts open-ended inputs.
+// Schema coercion and server-injected identity fields always take precedence.
+func mcpArguments(ctx context.Context, args map[string]string, schema map[string]any) map[string]any {
+	result := mcpArgumentsFromStrings(args, schema)
+	raw, _ := ctx.Value(canonicalInput{}).([]byte)
+	if len(raw) == 0 {
+		return result
+	}
+	var native map[string]any
+	if json.Unmarshal(raw, &native) != nil {
+		return result
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for k, v := range native {
+		original, exists := args[k]
+		if !exists || props[k] != nil || strings.HasPrefix(k, "_") {
+			continue
+		}
+		switch x := v.(type) {
+		case bool:
+			if strconv.FormatBool(x) == original {
+				result[k] = x
+			}
+		case float64:
+			if n, err := strconv.ParseFloat(original, 64); err == nil && x == n {
+				result[k] = x
+			}
+		}
+	}
+	return result
 }

@@ -573,6 +573,12 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 	// tools, but not evolve: their directive is caller-owned live-session
 	// configuration, not durable policy for the worker to rewrite.
 	addManagedThreadBuiltins(toolSet, isSystem, opts.Ephemeral && opts.Realtime)
+	memory := tm.parent.memory
+	if isolatedConversation(id) {
+		// No parent recall, history, delegation, or native cross-thread messages.
+		memory = &MemoryStore{}
+		toolSet = map[string]bool{"pace": true, "search_tools": true}
+	}
 	// Leaders get kill/update only if spawn was explicitly requested
 	if canSpawn && toolSet["spawn"] {
 		toolSet["kill"] = true
@@ -821,7 +827,7 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 		activeWork:             true,
 		maxHistory:             historyLimit,
 		promptCacheResetReason: "startup",
-		memory:                 tm.parent.memory,
+		memory:                 memory,
 		session:                newChildSession(tm.parent, id),
 		toolResultAge:          map[string]int{},
 		toolResultHistorical:   map[string]bool{},
@@ -1952,7 +1958,12 @@ func (tm *ThreadManager) backfillAPIThread(id string, inheritMain bool, suffix s
 	return changed
 }
 
+func isolatedConversation(id string) bool { return strings.HasPrefix(id, "talk-") }
+
 func (tm *ThreadManager) ValidateAgentTarget(id string) error {
+	if isolatedConversation(id) {
+		return fmt.Errorf("conversation is managed by the server")
+	}
 	tm.mu.RLock()
 	thread, exists := tm.threads[id]
 	tm.mu.RUnlock()

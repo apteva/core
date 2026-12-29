@@ -46,6 +46,10 @@ func main() {
 	if len(os.Args) > 1 && (os.Args[1] == "--version" || os.Args[1] == "version") {
 		// Keep --version first: older binaries safely return their version when
 		// Server probes this protocol instead of starting an agent.
+		if len(os.Args) > 2 && os.Args[2] == "--system-capabilities" {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"version": CoreVersion, "protocol": "agentsystem/v1", "features": []string{"parallel", "isolated_threads", "interrupted_calls"}})
+			return
+		}
 		if len(os.Args) > 2 && os.Args[2] == "--builtin-capabilities" {
 			_ = json.NewEncoder(os.Stdout).Encode(core.ProviderBuiltinCatalog())
 			return
