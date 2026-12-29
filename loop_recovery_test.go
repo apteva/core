@@ -58,6 +58,8 @@ func registerSleepTool(th *Thinker, name string, d time.Duration) {
 // An outage longer than the retries inside one turn must not end the thread's
 // timer: it tries again by itself and answers what was waiting.
 func TestThreadRecoversByItselfAfterProviderOutage(t *testing.T) {
+	t.Setenv("APTEVA_TURN_DIR", t.TempDir())
+	t.Setenv("APTEVA_TURN_LIMIT", "1")
 	synctest.Test(t, func(t *testing.T) {
 		t.Chdir(t.TempDir())
 		start := time.Now()
@@ -84,6 +86,9 @@ func TestThreadRecoversByItselfAfterProviderOutage(t *testing.T) {
 		synctest.Wait()
 		if wake := th.status().nextActivityAt(); !wake.After(time.Now()) || wake.After(time.Now().Add(inferenceRetryMax)) {
 			t.Fatalf("status shows the next activity at %s, now %s", wake, time.Now())
+		}
+		if th.projectTurn != nil {
+			t.Fatal("provider retry wait retained a project slot")
 		}
 		time.Sleep(100 * time.Minute)
 		synctest.Wait()

@@ -3052,6 +3052,9 @@ func (t *Thinker) Run() {
 			if t.work != nil {
 				_ = t.publishThreadWork(workAtRequest, "The backend request failed: "+err.Error(), "failed", nil)
 			}
+			// A provider outage must not tie up the project's last slot.
+			t.projectTurn.release()
+			t.projectTurn = nil
 			if !t.waitToRetryInference(err, time.Now()) {
 				return
 			}
