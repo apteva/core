@@ -786,6 +786,8 @@ type Thinker struct {
 	mutations               []runtimeMutation
 	runtimeRunning          bool
 	requestCancel           context.CancelFunc
+	stopExecution           string // only for a single, isolated in-flight inference
+	stopInference           func() bool
 	snapshotMu              sync.Mutex
 	owner                   *ThreadManager
 	apiKey                  string
@@ -3032,6 +3034,14 @@ func (t *Thinker) Run() {
 			t.telemetry.Emit("execution.running", t.threadID, ExecutionPhaseData{ThreadID: t.threadID, Phase: string(ExecutionPhaseLLMStart), State: "running", Iteration: t.iteration, RequestID: workAtRequest.ID, Revision: workAtRequest.Revision, DelegationID: workAtRequest.DelegationID})
 		}
 		chatResp, err := t.callLLMWithRuntimeMutations(runCtx, requestMessages)
+		if err == errGenerationStopped {
+			t.projectTurn.release()
+			t.projectTurn = nil
+			if !t.finishStoppedGeneration() {
+				return
+			}
+			continue
+		}
 		if t.work != nil && !t.work.current(workAtRequest) {
 			t.preserveSupersededWork(chatResp)
 			continue
@@ -3657,13 +3667,18 @@ func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider 
 		}
 	}
 
+	offsets := make(map[string]int)
 	onToolChunk := func(toolName, callID, chunk string) {
 		request.output("tool", toolName != "" || chunk != "")
 		t.bus.Publish(Event{Type: EventToolChunk, From: t.threadID, Text: chunk, ToolName: toolName, Iteration: t.iteration})
 		if t.telemetry != nil {
 			t.telemetry.EmitLive("llm.tool_chunk", t.threadID, map[string]any{
-				"tool": toolName, "id": callID, "chunk": chunk, "iteration": t.iteration,
+				"tool": toolName, "id": callID, "chunk": chunk, "iteration": t.iteration, "offset": offsets[callID],
+				// A restored worker may have been traced before registering
+				// telemetry. Bind deltas to this request, not the current worker.
+				"request_id": request.ids.RequestID, "execution_ids": request.ids.ExecutionIDs,
 			})
+			offsets[callID] += len(chunk)
 		}
 	}
 

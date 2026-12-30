@@ -138,6 +138,7 @@ func newCoreHTTPServer(thinker *Thinker) (*http.Server, error) {
 	// realtime-spawn time. PCM16 binary WebSocket frames in both
 	// directions.
 	mux.HandleFunc("/realtime/audio", api.apiAuth(api.realtimeAudioHandler))
+	mux.HandleFunc("/events/stop", api.apiAuth(api.stopGeneration))
 	mux.HandleFunc("/events", api.apiAuth(api.events))
 	mux.HandleFunc("/pause", api.apiAuth(api.pause))
 	mux.HandleFunc("/control", api.apiAuth(api.control))
