@@ -4,8 +4,64 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 )
+
+// Resolve optional previews for the model actually serving this attempt.
+// A fallback or later turn may use a different model. Never edit the inbox,
+// archive, or the shared slice of messages for a retry.
+func (t *Thinker) chatPreviewsForModel(messages []Message, provider, model string) []Message {
+	var out []Message
+	var include bool
+	for i, msg := range messages {
+		for j, part := range msg.Parts {
+			if !part.OptionalImage {
+				continue
+			}
+			if out == nil {
+				include = t.acceptsChatImages(provider, model)
+				out = append([]Message(nil), messages...)
+			}
+			parts := append([]ContentPart(nil), msg.Parts[:j]...)
+			for _, p := range msg.Parts[j:] {
+				if p.OptionalImage && !include {
+					continue
+				}
+				p.OptionalImage = false
+				parts = append(parts, p)
+			}
+			out[i].Parts = parts
+			break
+		}
+	}
+	if out == nil {
+		return messages
+	}
+	return out
+}
+
+func (t *Thinker) acceptsChatImages(provider, model string) bool {
+	if t.config != nil {
+		if pc := t.config.GetProviderByName(provider); pc != nil {
+			if inputs := pc.ModelCapabilities[model].InputModalities; len(inputs) > 0 {
+				return slices.Contains(inputs, "image")
+			}
+		}
+	}
+	// Older connections may predate the model catalog. Keep unrecognized
+	// models on the file-handle path rather than guessing from a transport.
+	switch provider {
+	case "openai-codex", "openai":
+		return strings.HasPrefix(model, "gpt-4o") || strings.HasPrefix(model, "gpt-4.1") ||
+			strings.HasPrefix(model, "gpt-5") || strings.HasPrefix(model, "gpt-6")
+	case "anthropic", "claude-subscription":
+		return strings.HasPrefix(model, "claude-3") || strings.HasPrefix(model, "claude-sonnet-") || strings.HasPrefix(model, "claude-opus-") || strings.HasPrefix(model, "claude-haiku-")
+	case "google":
+		return strings.HasPrefix(model, "gemini-")
+	}
+	return false
+}
 
 const transientAttachmentHistoryNotice = "[Transient attachments were supplied for immediate analysis; their content and access URLs are not retained in conversation history.]"
 

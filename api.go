@@ -627,6 +627,9 @@ func parseAPIEventMessage(raw json.RawMessage) (string, []ContentPart, error) {
 	}
 	var textParts []string
 	for i, part := range parts {
+		if part.OptionalImage && !isInlineChatImage(part) {
+			return "", nil, fmt.Errorf("message part %d: optional_image requires an inline image", i)
+		}
 		switch part.Type {
 		case "text":
 			if strings.TrimSpace(part.Text) == "" {

@@ -624,7 +624,7 @@ func labelChatImages(parts []ContentPart, state func(part int) int) []ContentPar
 			out = append(out, ContentPart{Type: "text", Text: chatImageRemovedNote(n, total)})
 			continue
 		}
-		out = append(out, ContentPart{Type: "text", Text: chatImageLabel(n, total)}, part)
+		out = append(out, ContentPart{Type: "text", Text: chatImageLabel(n, total), OptionalImage: part.OptionalImage}, part)
 	}
 	return out
 }

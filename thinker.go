@@ -3694,6 +3694,7 @@ func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider 
 	}
 
 	modelID := modelIDForProvider(provider, tier)
+	messages = t.chatPreviewsForModel(messages, provider.Name(), modelID)
 	hosted := t.hostedDiscovery(provider.Name(), modelID, nativeTools)
 	ctx, messages = hosted.prepare(ctx, messages)
 	messages = fileRefMessagesForModel(messages)

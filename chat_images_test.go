@@ -38,6 +38,54 @@ func requestText(messages []Message) string {
 	return b.String()
 }
 
+func TestChatPreviewLabelsAreOptional(t *testing.T) {
+	if _, _, err := parseAPIEventMessage([]byte(`[{"type":"text","text":"request","optional_image":true}]`)); err == nil {
+		t.Fatal("text cannot be optional")
+	}
+	_, parts, err := parseAPIEventMessage([]byte(`[{"type":"text","text":"request"},{"type":"image_url","optional_image":true,"image_url":{"url":"data:image/png;base64,AQID"}}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := []Message{{Role: "user", Parts: labelChatImages(parts, func(int) int { return 0 })}}
+	th := &Thinker{}
+	if got := th.chatPreviewsForModel(msg, "other", "unknown"); requestText(got) != "request\n" || len(got[0].Parts) != 1 {
+		t.Fatal("removed image left a misleading label")
+	}
+	if got := th.chatPreviewsForModel(msg, "openai-codex", "gpt-6.2-sol"); !strings.Contains(requestText(got), chatImageLabel(1, 1)) || len(inlineChatImages(got)) != 1 {
+		t.Fatal("lost preview or label")
+	}
+}
+
+func TestChatPreviewsFollowTheActualModel(t *testing.T) {
+	th := &Thinker{config: &Config{Providers: []ProviderConfig{
+		{Name: "custom", ModelCapabilities: map[string]ModelCapabilities{"shared": {InputModalities: []string{"text", "image"}}}},
+		{Name: "openai-codex", ModelCapabilities: map[string]ModelCapabilities{"shared": {InputModalities: []string{"text"}}, "gpt-6.2-sol": {InputModalities: []string{"text"}}}},
+	}}}
+	image := chatImagePart([]byte("preview"))
+	image.OptionalImage = true
+	original := []Message{{Role: "user", Parts: []ContentPart{{Type: "text", Text: "blobref://first"}, image, {Type: "text", Text: "blobref://second"}, image}}}
+	for _, tc := range []struct {
+		provider, model string
+		want            int
+	}{
+		{"custom", "shared", 2}, {"openai-codex", "shared", 0}, {"openai-codex", "gpt-6.2-sol", 0},
+		{"unknown", "unknown", 0}, {"openai-codex", "gpt-5.4", 2}, {"custom", "shared", 2},
+	} {
+		got := th.chatPreviewsForModel(original, tc.provider, tc.model)
+		if len(inlineChatImages(got)) != tc.want || requestText(got) != requestText(original) {
+			t.Fatalf("%s/%s lost handles or projected wrong images", tc.provider, tc.model)
+		}
+		for _, p := range got[0].Parts {
+			if p.OptionalImage {
+				t.Fatal("internal marker escaped to provider")
+			}
+		}
+		if !original[0].Parts[1].OptionalImage || len(inlineChatImages(original)) != 2 {
+			t.Fatal("modified original request")
+		}
+	}
+}
+
 // The first request of a turn is often spent loading a tool. The image the
 // user sent must still be there when the model answers.
 func TestInlineChatImageStaysAfterTheFirstRequest(t *testing.T) {
