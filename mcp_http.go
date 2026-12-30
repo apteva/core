@@ -173,6 +173,9 @@ func (s *MCPHTTPServer) postInSession(ctx context.Context, body []byte, includeA
 		}
 		if agentID := os.Getenv("AGENT_ID"); agentID != "" && isAptevaAppMCPURL(currentURL) {
 			httpReq.Header.Set("X-Apteva-Caller-Agent", agentID)
+			if id, _ := ctx.Value(receiptKey{}).(string); id != "" {
+				httpReq.Header.Set("X-Apteva-Receipt-ID", id)
+			}
 		}
 		if isAptevaBlobMCPURL(currentURL) {
 			if thread, _ := ctx.Value(blobCallerThreadKey{}).(string); thread != "" {

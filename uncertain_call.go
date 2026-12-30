@@ -13,12 +13,7 @@ func (s *Session) uncertainPath(name string, args map[string]string) string {
 	if s == nil || s.path == "" {
 		return ""
 	}
-	input := map[string]string{}
-	for k, v := range args {
-		if k != "_reason" {
-			input[k] = v
-		}
-	}
+	input := operationArgs(args)
 	data, _ := json.Marshal([]any{name, input})
 	return fmt.Sprintf("%s.uncertain-%x", s.path, sha256.Sum256(data))
 }
@@ -37,4 +32,15 @@ func (s *Session) uncertain(name string, args map[string]string) bool {
 	}
 	_, err := os.Stat(path)
 	return !os.IsNotExist(err)
+}
+
+// The model explanation is stripped before dispatch but remains in the session.
+func operationArgs(args map[string]string) map[string]string {
+	input := map[string]string{}
+	for k, v := range args {
+		if k != "_reason" {
+			input[k] = v
+		}
+	}
+	return input
 }

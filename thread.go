@@ -919,7 +919,7 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 	// Load conversation history from persistent session (for respawned threads)
 	restoredToolResultBudget, _ := thinker.historicalToolResultBudgets()
 	if !opts.Realtime {
-		if err := thinker.session.answerInterruptedCalls(); err != nil {
+		if err := thinker.session.answerInterruptedCalls(thinker.registry); err != nil {
 			logMsg("SESSION", fmt.Sprintf("[%s] check interrupted calls: %v", id, err))
 		}
 	}

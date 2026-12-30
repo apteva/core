@@ -165,6 +165,7 @@ func registerStagedMCP(s *stagedMCP, registry *ToolRegistry, index *ToolIndex, b
 			InputSchema:    tool.InputSchema,
 			MCP:            true, // hidden until activated; old MainAccess flag is gone
 			MCPServer:      cfg.Name,
+			lookupReceipt:  mcpReceiptLookup(srv, cfg.URL, tool),
 			MCPApp:         cfg.URL != "" && isAptevaAppMCPURL(cfg.URL),
 			WakeOnResult: normalizeWakeOnResultPolicy(
 				func() any {

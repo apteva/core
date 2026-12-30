@@ -1456,7 +1456,7 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 
 	// Load conversation history from persistent session
 	restoredToolResultBudget, _ := t.historicalToolResultBudgets()
-	if err := t.session.answerInterruptedCalls(); err != nil {
+	if err := t.session.answerInterruptedCalls(t.registry); err != nil {
 		logMsg("SESSION", fmt.Sprintf("[main] check interrupted calls: %v", err))
 	}
 	if saved, summaries := t.session.LoadTail(defaultLoadTail, restoredToolResultBudget); len(saved) > 0 {
@@ -2489,7 +2489,19 @@ func (t *Thinker) waitForRestoredWake() bool {
 		t.wakeReason = "resume"
 		return true
 	}
-	if t.nextWakeAt.IsZero() && !t.paceDurable {
+	// A receipt alone is not a startup prompt. Preserve the usual timing
+	// policy, including the idle fallback if we stopped before saving pace.
+	quiet := false
+	if n := len(t.messages); n > 1 && pureToolResults(t.messages[n-1]) {
+		for _, result := range t.messages[n-1].ToolResults {
+			if result.Silent {
+				quiet = true
+				t.settleEventExecutions("event_wait")
+				break
+			}
+		}
+	}
+	if !quiet && t.nextWakeAt.IsZero() && !t.paceDurable {
 		t.wakeReason = "startup"
 		return true
 	}
@@ -2813,7 +2825,7 @@ func (t *Thinker) Run() {
 			trMsg := t.archiveToolResultMessage(Message{Role: "user", ToolResults: toolResults})
 			t.messages = append(t.messages, trMsg)
 			if t.session != nil {
-				if err := t.session.AppendMessage(trMsg, t.iteration, TokenUsage{}); err != nil {
+				if err := t.session.appendPendingResults(trMsg, t.iteration); err != nil {
 					t.recordPersistenceFailure(err)
 					return
 				}
@@ -3505,6 +3517,18 @@ func (t *Thinker) Run() {
 		}
 	wait:
 		select {
+		case <-t.toolCompleted:
+			// A silent completion closes the execution without a model wake.
+			t.silentToolMu.Lock()
+			quiet := len(t.silentToolResults) > 0
+			t.silentToolMu.Unlock()
+			if quiet && t.pendingToolCount() == 0 && t.asyncToolsActive.Load() == 0 && len(t.sub.Wake) == 0 && len(t.sub.C) == 0 {
+				t.settleEventExecutions("event_wait")
+				t.activeWork = false
+				t.model = t.agentModel
+				t.publishRuntimeStatus()
+			}
+			goto wait
 		case <-timerC:
 			t.wakeDeadlineFired = true
 			t.wakeReason = "timer"

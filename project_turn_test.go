@@ -58,7 +58,7 @@ func TestRestartBlocksIdenticalSideEffect(t *testing.T) {
 	if err := s.Append(SessionEntry{Role: "assistant", ToolCalls: []NativeToolCall{call}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.answerInterruptedCalls(); err != nil {
+	if err := s.answerInterruptedCalls(nil); err != nil {
 		t.Fatal(err)
 	}
 	restarted := NewSession(dir, "main")

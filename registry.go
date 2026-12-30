@@ -81,7 +81,8 @@ type ToolDef struct {
 	// WakeOnResult controls whether an async tool result wakes the thinker.
 	// Default is always. MCP tools may override this via
 	// _meta["io.apteva/wakeOnResult"] = "on_error".
-	WakeOnResult WakeOnResultPolicy
+	WakeOnResult  WakeOnResultPolicy
+	lookupReceipt func(ctx context.Context, thread, id string) bool
 	// TurnDisposition defaults to continue for inline Core tools. pace yields
 	// after a successful result; done terminates its worker.
 	TurnDisposition ToolTurnDisposition
