@@ -3,9 +3,11 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"strings"
@@ -138,6 +140,14 @@ func decodeMCPBody(contentType string, body []byte) ([]byte, error) {
 	return body, nil
 }
 
+// Operator text is never a tool argument or authorization input. Only the
+// local signed gateway gets it. Use the runtime span, not a provider call ID.
+type operatorActivityKey struct{}
+type operatorActivity struct {
+	Span   string `json:"span"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // doPOSTContext issues a POST to the current URL, manually following 307/308
 // redirects up to 3 hops while preserving the body. Returns the response
 // headers + raw body bytes. Updates srv.url in-place to the post-redirect
@@ -172,8 +182,15 @@ func (s *MCPHTTPServer) postInSession(ctx context.Context, body []byte, includeA
 		}
 		if agentID := os.Getenv("AGENT_ID"); agentID != "" && isAptevaAppMCPURL(currentURL) {
 			httpReq.Header.Set("X-Apteva-Caller-Agent", agentID)
+			if id, _ := ctx.Value(receiptKey{}).(string); id != "" {
+				httpReq.Header.Set("X-Apteva-Receipt-ID", id)
+			}
 		}
 		if isAptevaBlobMCPURL(currentURL) {
+			if activity, ok := ctx.Value(operatorActivityKey{}).(operatorActivity); ok {
+				raw, _ := json.Marshal(activity)
+				httpReq.Header.Set("X-Apteva-Tool-Activity", base64.RawURLEncoding.EncodeToString(raw))
+			}
 			if thread, _ := ctx.Value(blobCallerThreadKey{}).(string); thread != "" {
 				httpReq.Header.Set("X-Apteva-File-Thread", thread)
 			}
@@ -386,12 +403,20 @@ func (s *MCPHTTPServer) CallToolTyped(name string, args map[string]string, input
 	return s.CallToolContext(context.Background(), name, args, inputSchema)
 }
 func (s *MCPHTTPServer) CallToolContext(ctx context.Context, name string, args map[string]string, inputSchema map[string]any) (ToolResponse, error) {
-	arguments := mcpArgumentsFromStrings(args, inputSchema)
+	arguments := mcpArguments(ctx, args, inputSchema)
+	// A transport failure after a write is not evidence that the remote
+	// operation failed. Preserve the uncertainty even if Core outlives Server.
+	var sent atomic.Bool
+	trace := &httptrace.ClientTrace{WroteRequest: func(httptrace.WroteRequestInfo) { sent.Store(true) }}
+	ctx = httptrace.WithClientTrace(ctx, trace)
 	result, _, err := s.callWithHeadersContext(ctx, "tools/call", map[string]any{
 		"name":      name,
 		"arguments": arguments,
 	})
 	if err != nil {
+		if sent.Load() && (strings.HasPrefix(err.Error(), "http:") || strings.HasPrefix(err.Error(), "read:") || strings.HasPrefix(err.Error(), "decode:") || strings.HasPrefix(err.Error(), "HTTP 5")) {
+			return ToolResponse{}, fmt.Errorf("%s (%w)", interruptedToolResult, err)
+		}
 		return ToolResponse{}, err
 	}
 

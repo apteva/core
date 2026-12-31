@@ -10,6 +10,8 @@ import (
 )
 
 type toolCall struct {
+	canonical         []byte
+	turn              *projectTurn
 	work              *ThreadWork     // immutable assignment revision at inference/queue admission
 	context           context.Context // optional call-owned cancellation, used by realtime
 	trace             *toolTrace
@@ -74,6 +76,7 @@ func executeTool(t *Thinker, call toolCall) {
 	launched := false
 	defer func() {
 		if !launched {
+			call.turn.release()
 			call.trace.finish("cancelled")
 		}
 	}()
@@ -125,10 +128,18 @@ func executeTool(t *Thinker, call toolCall) {
 	}
 
 	launched = true
+	turn := call.turn
 	go func() {
+		defer turn.release()
 		defer call.trace.finish("cancelled")
 		defer t.releaseToolSlot()
-		defer t.asyncToolsActive.Add(-1)
+		defer func() {
+			t.asyncToolsActive.Add(-1)
+			select {
+			case t.toolCompleted <- struct{}{}:
+			default:
+			}
+		}()
 		ctx, cancel := context.WithTimeout(t.toolContext(), toolCallTimeout(call))
 		if call.context != nil {
 			// Retain owner shutdown/reset semantics while adding cancellation
@@ -152,12 +163,6 @@ func executeTool(t *Thinker, call toolCall) {
 		t.toolCancels.Store(call.NativeID, context.CancelFunc(cancel))
 		t.toolLifecycleMu.Unlock()
 		defer func() { cancel(); t.toolCancels.Delete(call.NativeID) }()
-		defer func() {
-			select {
-			case t.toolCompleted <- struct{}{}:
-			default:
-			}
-		}()
 		logMsg("TOOL", fmt.Sprintf("dispatch %s", call.Name))
 		start := time.Now()
 		defer func() {
@@ -213,7 +218,11 @@ func executeTool(t *Thinker, call toolCall) {
 		} else {
 			var blocked error
 			if def.MCP {
-				blocked = t.checkRequiredAction(call)
+				if t.session.uncertain(call.Name, call.Args) {
+					blocked = fmt.Errorf("%s Automatic repeat blocked. Ask the operator to reconcile the original operation.", interruptedToolResult)
+				} else {
+					blocked = t.checkRequiredAction(call)
+				}
 				if blocked == nil {
 					blocked = t.checkMCPProgress(call)
 				}
@@ -225,12 +234,40 @@ func executeTool(t *Thinker, call toolCall) {
 				}
 			} else {
 				dispatchArgs := toolDispatchArgs(t, call)
+				if def.MCP {
+					activity := operatorActivity{Span: call.trace.id}
+					if callData.ReasonSource == "model" {
+						activity.Reason = boundToolActivityLabel(strings.Join(strings.Fields(callData.Reason), " "))
+					}
+					ctx = context.WithValue(ctx, operatorActivityKey{}, activity)
+				}
+				if def.MCP && len(call.canonical) > 0 {
+					ctx = context.WithValue(ctx, canonicalInput{}, call.canonical)
+				}
 				if t.telemetry != nil && def.MCP {
-					typedArgs := mcpArgumentsFromStrings(dispatchArgs, def.InputSchema)
+					typedArgs := mcpArguments(ctx, dispatchArgs, def.InputSchema)
 					t.telemetry.Emit("tool.arguments", t.threadID, call.trace.data(newToolArgumentsData(call.NativeID, call.Name, "mcp_typed", typedArgs)))
 					t.telemetry.Emit("tool.dispatch", t.threadID, call.trace.data(map[string]any{"id": call.NativeID, "manifest_hash": call.manifestHash, "resolved": toolIdentity(def), "arguments": newToolArgumentsData(call.NativeID, call.Name, "dispatched", typedArgs)}))
 				}
+				var receipt string
+				if def.lookupReceipt != nil && call.NativeID != "" {
+					receipt = toolReceiptID(t.threadID, call.NativeID, call.Name, call.Args)
+					ctx = context.WithValue(ctx, receiptKey{}, receipt)
+				}
 				resp = t.registry.dispatchDefinition(withMemoryCaller(ctx, t.threadID), def, dispatchArgs)
+				if receipt != "" && resp.IsError && strings.Contains(resp.Text, interruptedToolResult) {
+					probe, cancel := context.WithTimeout(t.toolContext(), 2*time.Second)
+					if def.lookupReceipt(probe, t.threadID, receipt) {
+						resp = ToolResponse{Text: confirmedToolResult}
+					}
+					cancel()
+				}
+				if def.MCP && resp.IsError && strings.Contains(resp.Text, interruptedToolResult) {
+					if err := t.session.flagUncertain(call.Name, call.Args, call.NativeID); err != nil {
+						logMsg("TOOL", "could not persist operation hold")
+						resp.Text += " Failed to save the operation hold."
+					}
+				}
 				if def.MCP && generation == t.toolGeneration.Load() {
 					t.recordMCPProgress(call, resp)
 					if !resp.IsError {
@@ -258,24 +295,6 @@ func executeTool(t *Thinker, call toolCall) {
 			return
 		}
 		logMsg("TOOL", fmt.Sprintf("result %s (%dms): bytes=%d error=%v", call.Name, time.Since(start).Milliseconds(), len(resp.Text), resp.IsError))
-
-		// Telemetry: tool.result
-		if t.telemetry != nil {
-			success := !resp.IsError && !strings.HasPrefix(resp.Text, "error") && !strings.HasPrefix(resp.Text, "unknown")
-			data := newToolResultData(
-				call.NativeID, call.Name, time.Since(start).Milliseconds(), success,
-				resp.Text, resp.Text, toolImagesBytes(resp.Images),
-			)
-			data.ExecutionIDs = executionIDs
-			t.telemetry.Emit("tool.result", t.threadID, call.trace.data(data))
-		}
-
-		// Emit visual chunk for TUI
-		resultPreviewForTUI := resp.Text
-		if len(resultPreviewForTUI) > 120 {
-			resultPreviewForTUI = resultPreviewForTUI[:120] + "..."
-		}
-		t.bus.Publish(Event{Type: EventChunk, From: t.threadID, Text: "\n← " + call.Name + ": " + resultPreviewForTUI + "\n", Iteration: t.status().Iteration})
 
 		// Inject result as a proper ToolResult event (text + optional image).
 		// MCP tools may opt into success-only silent delivery via
@@ -307,9 +326,42 @@ func executeTool(t *Thinker, call toolCall) {
 		if generation != t.toolGeneration.Load() {
 			return
 		}
-		// Remove pending atomically with publishing the terminal result, so a
-		// placeholder cannot be inserted between these operations.
+		_, hasPlaceholder := t.placeholdersSent.LoadAndDelete(call.NativeID)
+		toolResult.Silent = wakePolicy == WakeOnResultOnError && !resp.IsError && !t.realtimeMode
+		// Pair the call on disk before publishing completion. A silent result
+		// may wait indefinitely for the next input. A placeholder already
+		// owns its call ID and late responses remain ordinary notices.
+		if !hasPlaceholder && call.NativeID != "" && t.session != nil && !t.realtimeMode {
+			msg, err := t.session.ArchiveToolResults(Message{Role: "user", ToolResults: []ToolResult{toolResult}})
+			if err == nil {
+				err = t.session.AppendMessage(msg, t.status().Iteration, TokenUsage{})
+			}
+			if err != nil {
+				t.recordPersistenceFailure(err)
+				return
+			}
+			toolResult = msg.ToolResults[0]
+			toolResult.journaled = true
+		}
 		t.pendingTools.Delete(call.NativeID)
+		// Telemetry: tool.result
+		if t.telemetry != nil {
+			success := !resp.IsError && !strings.HasPrefix(resp.Text, "error") && !strings.HasPrefix(resp.Text, "unknown")
+			data := newToolResultData(
+				call.NativeID, call.Name, time.Since(start).Milliseconds(), success,
+				resp.Text, resp.Text, toolImagesBytes(resp.Images),
+			)
+			data.ExecutionIDs = executionIDs
+			t.telemetry.Emit("tool.result", t.threadID, call.trace.data(data))
+		}
+
+		// Emit visual chunk for TUI
+		resultPreviewForTUI := resp.Text
+		if len(resultPreviewForTUI) > 120 {
+			resultPreviewForTUI = resultPreviewForTUI[:120] + "..."
+		}
+		t.bus.Publish(Event{Type: EventChunk, From: t.threadID, Text: "\n← " + call.Name + ": " + resultPreviewForTUI + "\n", Iteration: t.status().Iteration})
+
 		// Late-result routing. If the iter-boundary barrier already
 		// injected a placeholder tool_result for this call id (because
 		// this goroutine didn't finish in time), we CANNOT publish a
@@ -320,7 +372,7 @@ func executeTool(t *Thinker, call toolCall) {
 		// prefixed [late-result] so it lands as a plain user message in
 		// the next drain. The model gets the real answer with a clear
 		// "this is the delayed result" label.
-		if _, hasPlaceholder := t.placeholdersSent.LoadAndDelete(call.NativeID); hasPlaceholder {
+		if hasPlaceholder {
 			lateText := fmt.Sprintf("[late-result] Tool %s (call id=%s) completed: %s", call.Name, call.NativeID, resultText)
 			t.bus.Publish(Event{
 				Type: EventInbox, To: t.threadID,
@@ -329,7 +381,7 @@ func executeTool(t *Thinker, call toolCall) {
 			return
 		}
 
-		if wakePolicy == WakeOnResultOnError && !resp.IsError && !t.realtimeMode {
+		if toolResult.Silent {
 			t.queueSilentToolResult(toolResult)
 			return
 		}

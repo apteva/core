@@ -765,6 +765,7 @@ type APIEvent struct {
 type ToolHandler func(t *Thinker, calls []toolCall, consumed []string) (replies []string, toolNames []string, results []ToolResult)
 
 type Thinker struct {
+	projectTurn             *projectTurn
 	mcpRecovery             mcpRecovery
 	catalogSnapshotMu       sync.Mutex
 	catalogSnapshotRevision uint64
@@ -785,6 +786,8 @@ type Thinker struct {
 	mutations               []runtimeMutation
 	runtimeRunning          bool
 	requestCancel           context.CancelFunc
+	stopExecution           string // only for a single, isolated in-flight inference
+	stopInference           func() bool
 	snapshotMu              sync.Mutex
 	owner                   *ThreadManager
 	apiKey                  string
@@ -1453,7 +1456,7 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 
 	// Load conversation history from persistent session
 	restoredToolResultBudget, _ := t.historicalToolResultBudgets()
-	if err := t.session.answerInterruptedCalls(); err != nil {
+	if err := t.session.answerInterruptedCalls(t.registry); err != nil {
 		logMsg("SESSION", fmt.Sprintf("[main] check interrupted calls: %v", err))
 	}
 	if saved, summaries := t.session.LoadTail(defaultLoadTail, restoredToolResultBudget); len(saved) > 0 {
@@ -1643,8 +1646,6 @@ func NewThinker(apiKey string, provider LLMProvider, cfg ...*Config) *Thinker {
 	if memorySettings.Excerpts {
 		t.startMemoryExcerpts()
 	}
-	t.startMemoryBackfill()
-
 	t.publishRuntimeStatus()
 	t.publishContextStatus()
 	publishThreadInboxEvents(t.bus, "main", pendingPersistentEvents(t.mainInboxEvents))
@@ -2488,7 +2489,19 @@ func (t *Thinker) waitForRestoredWake() bool {
 		t.wakeReason = "resume"
 		return true
 	}
-	if t.nextWakeAt.IsZero() && !t.paceDurable {
+	// A receipt alone is not a startup prompt. Preserve the usual timing
+	// policy, including the idle fallback if we stopped before saving pace.
+	quiet := false
+	if n := len(t.messages); n > 1 && pureToolResults(t.messages[n-1]) {
+		for _, result := range t.messages[n-1].ToolResults {
+			if result.Silent {
+				quiet = true
+				t.settleEventExecutions("event_wait")
+				break
+			}
+		}
+	}
+	if !quiet && t.nextWakeAt.IsZero() && !t.paceDurable {
 		t.wakeReason = "startup"
 		return true
 	}
@@ -2553,6 +2566,11 @@ func (t *Thinker) Run() {
 	default:
 	}
 	t.beginRuntime()
+	// An idle, constructed thinker need not own a background ticker. The
+	// parent maintains embeddings for all threads once its runtime starts.
+	if t.threadID == "main" {
+		t.startMemoryBackfill()
+	}
 	defer t.endRuntime()
 	t.workerMilestone("ready", "")
 	defer t.workerMilestone("finished", "cancelled")
@@ -2603,8 +2621,11 @@ func (t *Thinker) Run() {
 		return
 	}
 
+	defer func() { t.projectTurn.release() }()
 	emptyLLMResponses := 0
 	for {
+		t.projectTurn.release()
+		t.projectTurn = nil
 		t.applyRuntimeMutations()
 		// Pause / quit handling.
 		//
@@ -2804,7 +2825,7 @@ func (t *Thinker) Run() {
 			trMsg := t.archiveToolResultMessage(Message{Role: "user", ToolResults: toolResults})
 			t.messages = append(t.messages, trMsg)
 			if t.session != nil {
-				if err := t.session.AppendMessage(trMsg, t.iteration, TokenUsage{}); err != nil {
+				if err := t.session.appendPendingResults(trMsg, t.iteration); err != nil {
 					t.recordPersistenceFailure(err)
 					return
 				}
@@ -3015,10 +3036,24 @@ func (t *Thinker) Run() {
 			}
 			continue
 		}
+		turn, turnErr := acquireProjectTurn(runCtx, t.quit)
+		if turnErr != nil {
+			logMsg("RUN", "project turn unavailable: "+turnErr.Error())
+			return
+		}
+		t.projectTurn = turn
 		if t.telemetry != nil {
 			t.telemetry.Emit("execution.running", t.threadID, ExecutionPhaseData{ThreadID: t.threadID, Phase: string(ExecutionPhaseLLMStart), State: "running", Iteration: t.iteration, RequestID: workAtRequest.ID, Revision: workAtRequest.Revision, DelegationID: workAtRequest.DelegationID})
 		}
 		chatResp, err := t.callLLMWithRuntimeMutations(runCtx, requestMessages)
+		if err == errGenerationStopped {
+			t.projectTurn.release()
+			t.projectTurn = nil
+			if !t.finishStoppedGeneration() {
+				return
+			}
+			continue
+		}
 		if t.work != nil && !t.work.current(workAtRequest) {
 			t.preserveSupersededWork(chatResp)
 			continue
@@ -3039,6 +3074,9 @@ func (t *Thinker) Run() {
 			if t.work != nil {
 				_ = t.publishThreadWork(workAtRequest, "The backend request failed: "+err.Error(), "failed", nil)
 			}
+			// A provider outage must not tie up the project's last slot.
+			t.projectTurn.release()
+			t.projectTurn = nil
 			if !t.waitToRetryInference(err, time.Now()) {
 				return
 			}
@@ -3195,7 +3233,7 @@ func (t *Thinker) Run() {
 		var calls []toolCall
 		if len(chatResp.ToolCalls) > 0 {
 			for _, ntc := range chatResp.ToolCalls {
-				calls = append(calls, toolCall{Name: ntc.Name, Args: ntc.Args, Raw: ntc.Name, NativeID: ntc.ID, work: cloneThreadWork(&workAtRequest)})
+				calls = append(calls, toolCall{Name: ntc.Name, Args: ntc.Args, canonical: ntc.CanonicalArgs, Raw: ntc.Name, NativeID: ntc.ID, work: cloneThreadWork(&workAtRequest)})
 			}
 		}
 		if t.work == nil {
@@ -3248,6 +3286,9 @@ func (t *Thinker) Run() {
 			}
 		}
 
+		// Waiting for an event or an approval consumes no turn slot.
+		t.projectTurn.release()
+		t.projectTurn = nil
 		// Inject results for inline-handled tools (pace, spawn, kill, etc.)
 		// so providers like Anthropic see matching tool_result for every tool_use
 		if len(inlineResults) > 0 {
@@ -3476,6 +3517,18 @@ func (t *Thinker) Run() {
 		}
 	wait:
 		select {
+		case <-t.toolCompleted:
+			// A silent completion closes the execution without a model wake.
+			t.silentToolMu.Lock()
+			quiet := len(t.silentToolResults) > 0
+			t.silentToolMu.Unlock()
+			if quiet && t.pendingToolCount() == 0 && t.asyncToolsActive.Load() == 0 && len(t.sub.Wake) == 0 && len(t.sub.C) == 0 {
+				t.settleEventExecutions("event_wait")
+				t.activeWork = false
+				t.model = t.agentModel
+				t.publishRuntimeStatus()
+			}
+			goto wait
 		case <-timerC:
 			t.wakeDeadlineFired = true
 			t.wakeReason = "timer"
@@ -3638,13 +3691,18 @@ func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider 
 		}
 	}
 
+	offsets := make(map[string]int)
 	onToolChunk := func(toolName, callID, chunk string) {
 		request.output("tool", toolName != "" || chunk != "")
 		t.bus.Publish(Event{Type: EventToolChunk, From: t.threadID, Text: chunk, ToolName: toolName, Iteration: t.iteration})
 		if t.telemetry != nil {
 			t.telemetry.EmitLive("llm.tool_chunk", t.threadID, map[string]any{
-				"tool": toolName, "id": callID, "chunk": chunk, "iteration": t.iteration,
+				"tool": toolName, "id": callID, "chunk": chunk, "iteration": t.iteration, "offset": offsets[callID],
+				// A restored worker may have been traced before registering
+				// telemetry. Bind deltas to this request, not the current worker.
+				"request_id": request.ids.RequestID, "execution_ids": request.ids.ExecutionIDs,
 			})
+			offsets[callID] += len(chunk)
 		}
 	}
 
@@ -3660,6 +3718,7 @@ func (t *Thinker) thinkWithProviderMessagesAtTier(ctx context.Context, provider 
 	}
 
 	modelID := modelIDForProvider(provider, tier)
+	messages = t.chatPreviewsForModel(messages, provider.Name(), modelID)
 	hosted := t.hostedDiscovery(provider.Name(), modelID, nativeTools)
 	ctx, messages = hosted.prepare(ctx, messages)
 	messages = fileRefMessagesForModel(messages)

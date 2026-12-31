@@ -196,6 +196,22 @@ func repairTornTail(path string) error {
 	return f.Sync()
 }
 
+// appendPendingResults saves inline, synthetic and placeholder results that
+// were not already committed by an async handler. Keep the live batch intact.
+func (s *Session) appendPendingResults(msg Message, iteration int) error {
+	var pending []ToolResult
+	for _, result := range msg.ToolResults {
+		if !result.journaled {
+			pending = append(pending, result)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	msg.ToolResults = pending
+	return s.AppendMessage(msg, iteration, TokenUsage{})
+}
+
 // ArchiveToolResults stores each payload before it enters the in-memory
 // conversation. The returned live message keeps the full payload through the
 // short retention window; persistence stores only internal archive metadata.
@@ -522,6 +538,12 @@ func (s *Session) LoadTail(n int, toolResultBudget ...int) (messages []Message, 
 		if e.Role == "tool_result" {
 			msg.Role = "user"
 		}
+		// Async handlers commit independently. Restore a single provider
+		// batch so one silent result cannot hide a sibling that needs a turn.
+		if n := len(messages); n > 0 && pureToolResults(msg) && pureToolResults(messages[n-1]) {
+			messages[n-1].ToolResults = append(messages[n-1].ToolResults, msg.ToolResults...)
+			continue
+		}
 		messages = append(messages, msg)
 	}
 
@@ -533,6 +555,10 @@ func (s *Session) LoadTail(n int, toolResultBudget ...int) (messages []Message, 
 	evictReplacedToolImages(messages, 0)
 
 	return messages, compactedSummaries
+}
+
+func pureToolResults(m Message) bool {
+	return m.Role == "user" && len(m.ToolResults) > 0 && m.Content == "" && len(m.Parts) == 0 && len(m.EventIDs) == 0 && m.Work == nil
 }
 
 // LoadAfter returns durable session entries strictly newer than after. The

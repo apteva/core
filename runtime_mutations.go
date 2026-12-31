@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"sync"
 )
 
 type runtimeMutation struct {
@@ -156,9 +157,22 @@ func (t *Thinker) applyRuntimeMutationBatch(inferenceRunning bool) (invalidated,
 	return invalidated, wake
 }
 func (t *Thinker) runtimeRequest(ctx context.Context) (context.Context, func()) {
-	request, cancel := context.WithCancel(ctx)
+	request, stop := context.WithCancelCause(ctx)
+	cancel := func() { stop(context.Canceled) }
+	ids := t.currentEventExecutions()
+	isolated := len(ids) == 1 && t.pendingToolCount() == 0 && t.asyncToolsActive.Load() == 0 && t.work == nil
 	t.mutationMu.Lock()
 	t.requestCancel = cancel
+	if isolated {
+		t.stopExecution = ids[0]
+		t.stopInference = func() bool {
+			if request.Err() != nil {
+				return false
+			}
+			stop(errGenerationStopped)
+			return context.Cause(request) == errGenerationStopped
+		}
+	}
 	for _, cmd := range t.mutations {
 		if cmd.invalidatesRequest {
 			cancel()
@@ -166,7 +180,14 @@ func (t *Thinker) runtimeRequest(ctx context.Context) (context.Context, func()) 
 		}
 	}
 	t.mutationMu.Unlock()
-	return request, func() { cancel(); t.mutationMu.Lock(); t.requestCancel = nil; t.mutationMu.Unlock() }
+	return request, sync.OnceFunc(func() {
+		t.mutationMu.Lock()
+		defer t.mutationMu.Unlock()
+		cancel()
+		t.requestCancel = nil
+		t.stopExecution = ""
+		t.stopInference = nil
+	})
 }
 
 // The owner services child creation while the provider runs. Child construction
@@ -195,6 +216,11 @@ func (t *Thinker) callLLMWithRuntimeMutations(ctx context.Context, messages []Me
 		case out := <-completed:
 			if out.panic != nil {
 				panic(out.panic) // preserve Run's existing panic recovery
+			}
+			// Atomically close the stop window before handing any calls to the loop.
+			finish()
+			if context.Cause(requestCtx) == errGenerationStopped {
+				return ChatResponse{}, errGenerationStopped
 			}
 			return out.response, out.err
 		case <-t.mutationWake:

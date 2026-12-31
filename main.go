@@ -49,6 +49,9 @@ type ContentPart struct {
 	InputAudio *InputAudio `json:"input_audio,omitempty"` // type=input_audio
 	AudioURL   *AudioURL   `json:"audio_url,omitempty"`   // type=audio_url
 	FileRef    *FileRef    `json:"file_ref,omitempty"`    // type=file_ref; opaque server-owned reference, never bytes
+	// OptionalImage is a preview of a file whose handle is already in the
+	// message. Project it only for models with image input, never as provider metadata.
+	OptionalImage bool `json:"optional_image,omitempty"`
 	// ToolImage marks an image a tool returned late (see toolResponseParts).
 	// Providers never receive it.
 	ToolImage *ToolImageSource `json:"tool_image,omitempty"`

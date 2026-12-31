@@ -1,6 +1,9 @@
 package core
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"time"
@@ -24,7 +27,7 @@ func (t *Thinker) turnUnfinished() bool {
 		return true
 	}
 	for _, result := range last.ToolResults {
-		if result.IsError || t.toolTurnDisposition(t.resultToolName(result)) == ToolTurnContinue {
+		if result.IsError || (!result.Silent && t.toolTurnDisposition(t.resultToolName(result)) == ToolTurnContinue) {
 			return true
 		}
 	}
@@ -63,11 +66,38 @@ func (t *Thinker) toolTurnDisposition(tool string) ToolTurnDisposition {
 	return ToolTurnContinue
 }
 
+// An opt-in MCP can confirm a commit lost between execution and the
+// local journal write. This is a read-only probe, never another tools/call.
+const receiptMethod = "io.apteva/toolReceipt"
+
+type receiptKey struct{}
+
+func toolReceiptID(thread, id, name string, args map[string]string) string {
+	raw, _ := json.Marshal([]any{thread, id, name, operationArgs(args)})
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+func mcpReceiptLookup(conn MCPConn, url string, tool mcpToolDef) func(context.Context, string, string) bool {
+	srv, ok := conn.(*MCPHTTPServer)
+	if !ok || !isAptevaAppMCPURL(url) || tool.Meta[receiptMethod] != true {
+		return nil
+	}
+	return func(ctx context.Context, thread, id string) bool {
+		raw, _, err := srv.callWithHeadersContext(ctx, receiptMethod, map[string]string{"name": tool.Name, "thread": thread, "receipt": id})
+		var reply struct {
+			Confirmed bool `json:"confirmed"`
+		}
+		return err == nil && json.Unmarshal(raw, &reply) == nil && reply.Confirmed
+	}
+}
+
+const confirmedToolResult = "The tool server confirmed that this operation completed successfully. Do not repeat it."
+
 // answerInterruptedCalls gives a result to the calls of the last response that
 // were running when the process stopped. Without one they would be removed as
 // unpaired, and the model could repeat an action with no sign that it had
 // already started it.
-func (s *Session) answerInterruptedCalls() error {
+func (s *Session) answerInterruptedCalls(registry *ToolRegistry) error {
 	s.mu.Lock()
 	entries, err := s.readEntriesLocked()
 	s.mu.Unlock()
@@ -87,15 +117,26 @@ func (s *Session) answerInterruptedCalls() error {
 	if last < 0 {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
 	var results []ToolResult
 	for _, call := range entries[last].ToolCalls {
 		if call.ID != "" && !answered[call.ID] {
+			if registry != nil {
+				if def := registry.Get(call.Name); def != nil && def.lookupReceipt != nil && def.lookupReceipt(ctx, s.threadID, toolReceiptID(s.threadID, call.ID, call.Name, call.Args)) {
+					results = append(results, ToolResult{CallID: call.ID, ToolName: call.Name, Content: confirmedToolResult, Silent: def.WakeOnResult == WakeOnResultOnError})
+					continue
+				}
+			}
+			if err := s.flagUncertain(call.Name, call.Args, call.ID); err != nil {
+				return err
+			}
 			results = append(results, ToolResult{CallID: call.ID, ToolName: call.Name, Content: interruptedToolResult, IsError: true})
 		}
 	}
 	if len(results) == 0 {
 		return nil
 	}
-	logMsg("SESSION", fmt.Sprintf("[%s] %d tool calls were interrupted by the last stop", s.threadID, len(results)))
+	logMsg("SESSION", fmt.Sprintf("[%s] reconciled %d pending tool calls after restart", s.threadID, len(results)))
 	return s.Append(SessionEntry{Timestamp: time.Now(), Role: "user", ToolResults: results, Iteration: entries[last].Iteration})
 }

@@ -573,6 +573,12 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 	// tools, but not evolve: their directive is caller-owned live-session
 	// configuration, not durable policy for the worker to rewrite.
 	addManagedThreadBuiltins(toolSet, isSystem, opts.Ephemeral && opts.Realtime)
+	memory := tm.parent.memory
+	if isolatedConversation(id) {
+		// No parent recall, history, delegation, or native cross-thread messages.
+		memory = &MemoryStore{}
+		isolateThreadTools(toolSet, tm.parent.registry)
+	}
 	// Leaders get kill/update only if spawn was explicitly requested
 	if canSpawn && toolSet["spawn"] {
 		toolSet["kill"] = true
@@ -821,7 +827,7 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 		activeWork:             true,
 		maxHistory:             historyLimit,
 		promptCacheResetReason: "startup",
-		memory:                 tm.parent.memory,
+		memory:                 memory,
 		session:                newChildSession(tm.parent, id),
 		toolResultAge:          map[string]int{},
 		toolResultHistorical:   map[string]bool{},
@@ -913,7 +919,7 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 	// Load conversation history from persistent session (for respawned threads)
 	restoredToolResultBudget, _ := thinker.historicalToolResultBudgets()
 	if !opts.Realtime {
-		if err := thinker.session.answerInterruptedCalls(); err != nil {
+		if err := thinker.session.answerInterruptedCalls(thinker.registry); err != nil {
 			logMsg("SESSION", fmt.Sprintf("[%s] check interrupted calls: %v", id, err))
 		}
 	}
@@ -1952,7 +1958,29 @@ func (tm *ThreadManager) backfillAPIThread(id string, inheritMain bool, suffix s
 	return changed
 }
 
+// Managed work and chat contexts use MCP for cross-thread communication.
+func isolatedConversation(id string) bool {
+	return strings.HasPrefix(id, "talk-") || strings.HasPrefix(id, "system-work-")
+}
+
+// Keep exact MCP grants for providers that use prompt-based tool calling.
+// Native worker controls must never expose another thread or its history.
+func isolateThreadTools(tools map[string]bool, registry *ToolRegistry) {
+	for name := range tools {
+		if registry != nil {
+			if def := registry.Get(name); def != nil && def.MCP {
+				continue
+			}
+		}
+		delete(tools, name)
+	}
+	tools["pace"], tools["search_tools"] = true, true
+}
+
 func (tm *ThreadManager) ValidateAgentTarget(id string) error {
+	if isolatedConversation(id) {
+		return fmt.Errorf("conversation is managed by the server")
+	}
 	tm.mu.RLock()
 	thread, exists := tm.threads[id]
 	tm.mu.RUnlock()
@@ -2494,6 +2522,9 @@ func planThreadProfile(thread *Thread, name, directive string, tools []string, o
 			}
 		}
 		addManagedThreadBuiltins(toolSet, thread.System, thread.Ephemeral && thread.IsRealtime)
+		if isolatedConversation(thread.ID) {
+			isolateThreadTools(toolSet, thread.Thinker.registry)
+		}
 		if thread.Children != nil && toolSet["spawn"] {
 			toolSet["kill"] = true
 			toolSet["update"] = true

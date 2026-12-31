@@ -260,6 +260,8 @@ type NativeToolCall struct {
 
 // ToolResult is sent back to the provider after executing a tool.
 type ToolResult struct {
+	Silent             bool               `json:"silent,omitempty"` // successful completion that does not request another model turn
+	journaled          bool               // async result already saved before delivery to the loop
 	DirectReceipt      *ThreadWorkReceipt `json:"direct_receipt,omitempty"` // Core-authored, not tool-controlled
 	CallID             string             `json:"call_id"`
 	ToolName           string             `json:"tool_name,omitempty"`

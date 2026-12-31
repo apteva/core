@@ -18,6 +18,7 @@ func queueTool(t *Thinker, call toolCall) {
 					for {
 						select {
 						case pending := <-t.toolQueue:
+							pending.turn.release()
 							pending.trace.finish("cancelled")
 						default:
 							return
@@ -31,6 +32,7 @@ func queueTool(t *Thinker, call toolCall) {
 	})
 	call.generation = t.toolGeneration.Load()
 	call.admitted = true
+	call.turn = t.projectTurn.retain()
 	call.Args = copyStringMap(call.Args)
 	call.executionIDs = t.currentEventExecutions()
 	t.resolveToolCall(&call)
@@ -40,10 +42,12 @@ func queueTool(t *Thinker, call toolCall) {
 	}
 	select {
 	case <-t.toolContext().Done():
+		call.turn.release()
 		call.trace.finish("cancelled")
 		t.pendingTools.Delete(call.NativeID)
 	case t.toolQueue <- call:
 	default:
+		call.turn.release()
 		call.trace.finish("rejected")
 		t.pendingTools.Delete(call.NativeID)
 		result := ToolResult{CallID: call.NativeID, ToolName: call.Name, IsError: true, Content: "Tool queue is full; wait for current work before retrying."}
