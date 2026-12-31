@@ -71,14 +71,25 @@ func TestRestartBlocksIdenticalSideEffect(t *testing.T) {
 }
 
 func TestConversationNativeBoundaries(t *testing.T) {
-	th := &Thinker{threadID: "talk-customer", toolAllowlist: map[string]bool{"send": true, "history_search": true, "spawn": true, "evolve": true}}
-	for name := range th.toolAllowlist {
-		if th.toolAuthorized(name) {
-			t.Errorf("permitted %s", name)
-		}
-	}
-	if (&ThreadManager{}).ValidateAgentTarget(th.threadID) == nil {
-		t.Fatal("native send entered a customer conversation")
+	for _, id := range []string{"talk-customer", "system-work-job"} {
+		t.Run(id, func(t *testing.T) {
+			registry := NewToolRegistry("")
+			registry.Register(&ToolDef{Name: "service_reply", MCP: true, MCPServer: "service", MCPLocalName: "reply"})
+			tools := map[string]bool{"send": true, "history_search": true, "spawn": true, "evolve": true, "service_reply": true}
+			th := &Thinker{threadID: id, registry: registry, toolAllowlist: tools}
+			for name := range tools {
+				if name != "service_reply" && th.toolAuthorized(name) {
+					t.Errorf("permitted %s", name)
+				}
+			}
+			if (&ThreadManager{}).ValidateAgentTarget(id) == nil {
+				t.Fatal("native send entered a managed thread")
+			}
+			isolateThreadTools(tools, registry)
+			if len(tools) != 3 || !tools["pace"] || !tools["search_tools"] || !th.modelToolCallable("service_reply", tools) {
+				t.Fatalf("unexpected prompt-only grants: %v", tools)
+			}
+		})
 	}
 }
 

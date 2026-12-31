@@ -577,7 +577,7 @@ func (tm *ThreadManager) spawnInternal(id, directive string, tools []string, opt
 	if isolatedConversation(id) {
 		// No parent recall, history, delegation, or native cross-thread messages.
 		memory = &MemoryStore{}
-		toolSet = map[string]bool{"pace": true, "search_tools": true}
+		isolateThreadTools(toolSet, tm.parent.registry)
 	}
 	// Leaders get kill/update only if spawn was explicitly requested
 	if canSpawn && toolSet["spawn"] {
@@ -1958,7 +1958,24 @@ func (tm *ThreadManager) backfillAPIThread(id string, inheritMain bool, suffix s
 	return changed
 }
 
-func isolatedConversation(id string) bool { return strings.HasPrefix(id, "talk-") }
+// Managed work and chat contexts use MCP for cross-thread communication.
+func isolatedConversation(id string) bool {
+	return strings.HasPrefix(id, "talk-") || strings.HasPrefix(id, "system-work-")
+}
+
+// Keep exact MCP grants for providers that use prompt-based tool calling.
+// Native worker controls must never expose another thread or its history.
+func isolateThreadTools(tools map[string]bool, registry *ToolRegistry) {
+	for name := range tools {
+		if registry != nil {
+			if def := registry.Get(name); def != nil && def.MCP {
+				continue
+			}
+		}
+		delete(tools, name)
+	}
+	tools["pace"], tools["search_tools"] = true, true
+}
 
 func (tm *ThreadManager) ValidateAgentTarget(id string) error {
 	if isolatedConversation(id) {
@@ -2505,6 +2522,9 @@ func planThreadProfile(thread *Thread, name, directive string, tools []string, o
 			}
 		}
 		addManagedThreadBuiltins(toolSet, thread.System, thread.Ephemeral && thread.IsRealtime)
+		if isolatedConversation(thread.ID) {
+			isolateThreadTools(toolSet, thread.Thinker.registry)
+		}
 		if thread.Children != nil && toolSet["spawn"] {
 			toolSet["kill"] = true
 			toolSet["update"] = true
