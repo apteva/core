@@ -234,6 +234,13 @@ func executeTool(t *Thinker, call toolCall) {
 				}
 			} else {
 				dispatchArgs := toolDispatchArgs(t, call)
+				if def.MCP {
+					activity := operatorActivity{Span: call.trace.id}
+					if callData.ReasonSource == "model" {
+						activity.Reason = boundToolActivityLabel(strings.Join(strings.Fields(callData.Reason), " "))
+					}
+					ctx = context.WithValue(ctx, operatorActivityKey{}, activity)
+				}
 				if def.MCP && len(call.canonical) > 0 {
 					ctx = context.WithValue(ctx, canonicalInput{}, call.canonical)
 				}

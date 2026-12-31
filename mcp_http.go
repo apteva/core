@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -139,6 +140,14 @@ func decodeMCPBody(contentType string, body []byte) ([]byte, error) {
 	return body, nil
 }
 
+// Operator text is never a tool argument or authorization input. Only the
+// local signed gateway gets it. Use the runtime span, not a provider call ID.
+type operatorActivityKey struct{}
+type operatorActivity struct {
+	Span   string `json:"span"`
+	Reason string `json:"reason,omitempty"`
+}
+
 // doPOSTContext issues a POST to the current URL, manually following 307/308
 // redirects up to 3 hops while preserving the body. Returns the response
 // headers + raw body bytes. Updates srv.url in-place to the post-redirect
@@ -178,6 +187,10 @@ func (s *MCPHTTPServer) postInSession(ctx context.Context, body []byte, includeA
 			}
 		}
 		if isAptevaBlobMCPURL(currentURL) {
+			if activity, ok := ctx.Value(operatorActivityKey{}).(operatorActivity); ok {
+				raw, _ := json.Marshal(activity)
+				httpReq.Header.Set("X-Apteva-Tool-Activity", base64.RawURLEncoding.EncodeToString(raw))
+			}
 			if thread, _ := ctx.Value(blobCallerThreadKey{}).(string); thread != "" {
 				httpReq.Header.Set("X-Apteva-File-Thread", thread)
 			}
